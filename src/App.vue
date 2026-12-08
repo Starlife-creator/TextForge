@@ -278,6 +278,16 @@ const estimateCostText = computed(() =>
 const batchStats = ref({ total: 0, phase1: 0, phase3: 0 });
 const chapterProgress = ref({ total: 0, done: 0 });
 const chapterRows = ref<{ id: string; label: string; status: string }[]>([]);
+// R2-05：长列表分段渲染（首 100 + 加载更多），千章时避免整表渲染
+const LIST_WINDOW = 100;
+const chapterRowsLimit = ref(LIST_WINDOW);
+const visibleChapterRows = computed(() => chapterRows.value.slice(0, chapterRowsLimit.value));
+// F-4：模板内联 filter 改 computed，避免每次渲染重算
+const reconstructedCount = computed(
+  () => chapterRows.value.filter((c) => c.status === 'reconstructed').length,
+);
+const splitChaptersLimit = ref(LIST_WINDOW);
+const visibleSplitChapters = computed(() => splitChapters.value.slice(0, splitChaptersLimit.value));
 const showChapterTree = ref(false);
 // 边跑边审三栏工作台状态：在 phase3 / phase3_accept / phase4 及已完成目录自动激活
 const rawPhase = ref('');
@@ -556,13 +566,32 @@ onUnmounted(() => {
   persist();
 });
 
+// R2-05：轮询改自调度 setTimeout 并做空闲退避——运行中 5s；
+// 空闲时 5s→10s→20s→30s 封顶，避免无任务时整页每 5s 全量
+// 拉 status 并触发整树重渲染。有状态变化（running 切换）即重置。
+let statusPollDelay = 5000;
+async function statusPollTick() {
+  const wasRunning = pipelineRunning.value;
+  await fetchStatus();
+  if (pipelineRunning.value) {
+    statusPollDelay = 5000;
+  } else if (wasRunning) {
+    statusPollDelay = 5000;
+  } else {
+    statusPollDelay = Math.min(30_000, statusPollDelay * 2);
+  }
+  if (statusTimer !== null) {
+    statusTimer = window.setTimeout(() => void statusPollTick(), statusPollDelay);
+  }
+}
 function startStatusPolling() {
   stopStatusPolling();
-  statusTimer = window.setInterval(fetchStatus, 5000);
+  statusPollDelay = 5000;
+  statusTimer = window.setTimeout(() => void statusPollTick(), statusPollDelay);
 }
 function stopStatusPolling() {
   if (statusTimer !== null) {
-    clearInterval(statusTimer);
+    clearTimeout(statusTimer);
     statusTimer = null;
   }
 }
@@ -798,12 +827,17 @@ watch([port, () => pipelineRunning.value], () => {
   refreshOutInfo();
 });
 
+let statusInFlight = false;
 async function fetchStatus(): Promise<boolean> {
   if (!port.value) return false;
+  // R2-17/R2-05：在飞守卫——上一发未回时不再叠发（慢后端下轮询
+  // 请求会排队堆积）
+  if (statusInFlight) return false;
+  statusInFlight = true;
   try {
     const q = outputPath.value ? `?output_path=${encodeURIComponent(outputPath.value)}` : '';
     const res = await apiFetch(`http://127.0.0.1:${port.value}/api/status${q}`);
-    if (!res.ok) return false;
+    if (!res.ok) { statusInFlight = false; return false; }
     const s = await res.json();
     // R10：这两个字段过去被前端整个忽略。progress.json 读坏了 / 闸门超时暂停时，
     // 界面显示的是「一片空白，像什么都没跑」，而真相在响应的这两个字段里。
@@ -847,7 +881,10 @@ async function fetchStatus(): Promise<boolean> {
       completion: s.usage?.completion_tokens || 0,
     };
     if (s.cost_ledger) costLedger.value = s.cost_ledger;
-    if (s.summaries) summaries.value = s.summaries;
+    // R2-05：大对象等值守卫——内容没变就不赋值，避免每轮询
+    // 触发整树重渲染（status 响应里 chapters/summaries 是大头）
+    if (s.summaries && JSON.stringify(s.summaries) !== JSON.stringify(summaries.value))
+      summaries.value = s.summaries;
     // 用 typeof 判断而非真值：0 也是合法状态（新一轮更短、或尚未开始），
     // 真值判断会让进度条/总数残留上一轮 run 的旧数字。
     if (typeof s.total_chapters === 'number') totalChapters.value = s.total_chapters;
@@ -862,7 +899,11 @@ async function fetchStatus(): Promise<boolean> {
         total: s.total_logic_chapters || 0,
         done: s.reconstructed_chapters || 0,
       };
-    if (Array.isArray(s.chapters_summary)) chapterRows.value = s.chapters_summary;
+    if (
+      Array.isArray(s.chapters_summary) &&
+      JSON.stringify(s.chapters_summary) !== JSON.stringify(chapterRows.value)
+    )
+      chapterRows.value = s.chapters_summary;
     reviewSummary.value =
       s.review_summary && typeof s.review_summary === 'object' ? s.review_summary : null;
     if (typeof s.current_phase === 'string') rawPhase.value = s.current_phase;
@@ -915,10 +956,12 @@ async function fetchStatus(): Promise<boolean> {
         addLog('已恢复质检决策（刷新后重开）', 'err');
       }
     }
+    statusInFlight = false;
     return true;
   } catch {
     // 轮询失败静默，等待下一次。返回 false 表示「本轮没有拿到权威状态」，
     // 调用方不能据此判定流水线已停。
+    statusInFlight = false;
     return false;
   }
 }
@@ -2373,18 +2416,26 @@ const canStart = computed(
             class="tree-toggle tabular"
             @click="showChapterTree = !showChapterTree"
           >
-            {{ showChapterTree ? '▾' : '▸' }} 章节概览（{{
-              chapterRows.filter((c) => c.status === 'reconstructed').length
-            }}/{{ chapterRows.length }} 已重构）
+            {{ showChapterTree ? '▾' : '▸' }} 章节概览（{{ reconstructedCount }}/{{
+              chapterRows.length
+            }} 已重构）
           </button>
         </div>
         <div v-if="showChapterTree && chapterRows.length" class="tree-box">
-          <div v-for="c in chapterRows" :key="c.id" class="tree-row">
+          <div v-for="c in visibleChapterRows" :key="c.id" class="tree-row">
             <span class="split-id">{{ c.label }}</span>
             <span class="badge" :class="c.status === 'reconstructed' ? 'ok' : ''">{{
               c.status === 'reconstructed' ? '已重构' : '待处理'
             }}</span>
           </div>
+          <button
+            v-if="chapterRowsLimit < chapterRows.length"
+            type="button"
+            class="tree-toggle"
+            @click="chapterRowsLimit += LIST_WINDOW"
+          >
+            加载更多（剩余 {{ chapterRows.length - chapterRowsLimit }} 章）
+          </button>
         </div>
 
         <div v-if="streamingText" class="stream-box">
@@ -2447,11 +2498,19 @@ const canStart = computed(
         <template v-if="splitDetection.reason">· {{ splitDetection.reason }}</template>
       </p>
       <div class="sum-list">
-        <div v-for="(c, i) in splitChapters" :key="i" class="split-row">
+        <div v-for="(c, i) in visibleSplitChapters" :key="i" class="split-row">
           <span class="split-id">{{ c.title || c.filename }}</span>
           <span v-if="c.is_virtual" class="badge paused">虚拟段</span>
           <span v-if="c.is_empty" class="badge err2">空章</span>
         </div>
+        <button
+          v-if="splitChaptersLimit < splitChapters.length"
+          type="button"
+          class="tree-toggle"
+          @click="splitChaptersLimit += LIST_WINDOW"
+        >
+          加载更多（剩余 {{ splitChapters.length - splitChaptersLimit }} 章）
+        </button>
       </div>
       <!-- 兜底：规则与 AI 都搞不定的创新排版，让用户直接给出章节标题行 -->
       <details class="redo-split">

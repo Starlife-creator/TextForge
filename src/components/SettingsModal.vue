@@ -70,8 +70,11 @@ let infoTimer: number | null = null;
 
 const filteredLogs = computed(() => {
   const f = logFilter.value.trim().toLowerCase();
-  if (!f) return logLines.value;
-  return logLines.value.filter((l) => l.toLowerCase().includes(f));
+  const lines = f
+    ? logLines.value.filter((l) => l.toLowerCase().includes(f))
+    : logLines.value;
+  // R2-05：渲染只取最新 300 行（此前上限 1500，长日志整表渲染卡顿）
+  return lines.slice(-300);
 });
 
 const uptimeText = computed(() => {

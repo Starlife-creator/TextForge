@@ -43,13 +43,19 @@ export async function initAuth(): Promise<void> {
   }
 }
 
+/** 默认请求超时（毫秒）。R2-17：原先 apiFetch 无任何超时，后端
+ * 卡死时请求永久挂起、界面假死。调用方传了自己的 signal 时以
+ * 调用方为准（其超时/取消语义优先）。 */
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
 /** 带 token 的 fetch。所有对后端的请求都应走这个。 */
 export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = {
     ...(init.headers as Record<string, string> | undefined),
     ...authHeaders(),
   };
-  return fetch(input, { ...init, headers });
+  const signal = init.signal ?? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS);
+  return fetch(input, { ...init, headers, signal });
 }
 
 export interface BusyRetryOptions {

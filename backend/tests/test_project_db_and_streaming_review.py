@@ -232,15 +232,23 @@ def test_chapters_api_list_diff_edit_qc_and_security(
     assert body_list["flagged_count"] == 1
     assert [c["chapter_num"] for c in body_list["chapters"]] == [1, 2, 3]
 
-    # 2. GET /api/chapters/1/diff
+    # 2. GET /api/chapters/1/diff（R2-06：默认轻量，不含全文）
     r_diff = client.get("/api/chapters/1/diff", params={"output_path": str(out_dir)})
     assert r_diff.status_code == 200
     d1 = r_diff.json()
     assert d1["chapter_num"] == 1
-    assert "雨夜惊雷" in d1["original_text"]
-    assert "惊雷夜雨" in d1["refactored_text"]
+    assert d1["texts_included"] is False
+    assert d1["original_text"] == "" and d1["refactored_text"] == ""
+    assert d1["has_refactored"] is True
     assert len(d1["diff_blocks"]) >= 1
     assert d1["stats"]["change_ratio"] > 0
+    # 2b. include_texts=1 懒加载全文（并排/编辑模式）
+    r_full = client.get("/api/chapters/1/diff",
+                        params={"output_path": str(out_dir), "include_texts": "true"})
+    d1f = r_full.json()
+    assert d1f["texts_included"] is True
+    assert "雨夜惊雷" in d1f["original_text"]
+    assert "惊雷夜雨" in d1f["refactored_text"]
 
     # 3. POST /api/chapters/1/review —— 标记 approved
     r_app = client.post(

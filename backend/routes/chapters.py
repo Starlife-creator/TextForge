@@ -145,7 +145,8 @@ def _list_chapters_sync(base: Path) -> dict[str, Any]:
     }
 
 
-def _get_chapter_diff_sync(base: Path, cnum: int) -> dict[str, Any]:
+def _get_chapter_diff_sync(base: Path, cnum: int,
+                           include_texts: bool = False) -> dict[str, Any]:
     db = get_project_db(base)
     db.ensure_hydrated()
     rec = db.get_chapter_record(cnum)
@@ -171,13 +172,18 @@ def _get_chapter_diff_sync(base: Path, cnum: int) -> dict[str, Any]:
         ],
     )
     diff = compute_chapter_diff(orig_text, ref_text)
+    # R2-06：默认只回 diff_blocks+统计——顶层两份全文与 blocks 内的
+    # 分段文本内容重复，整章传输近两倍冗余。并排/编辑模式需要全文
+    # 时以 include_texts=1 懒加载。
     return {
         "chapter_num": rec["chapter_num"],
         "chapter_id": cid,
         "title": rec["title"],
         "status": rec["status"],
-        "original_text": orig_text,
-        "refactored_text": ref_text,
+        "texts_included": include_texts,
+        "has_refactored": bool(ref_text),
+        "original_text": orig_text if include_texts else "",
+        "refactored_text": ref_text if include_texts else "",
         "diff_blocks": diff["diff_blocks"],
         "stats": diff["stats"],
         "qc_issues": rec["qc_issues"],
@@ -660,12 +666,17 @@ async def audit_chapters(
 async def chapter_diff(
     chapter_num: str,
     output_path: str | None = Query(None),
+    include_texts: bool = Query(False),
 ) -> dict[str, Any]:
-    """读取单章原文与重构稿并计算句子/段落级结构化 Diff。"""
+    """读取单章原文与重构稿并计算句子/段落级结构化 Diff。
+
+    默认不回顶层全文（见 _get_chapter_diff_sync 的 R2-06 说明）。
+    """
     cnum = _validate_chapter_num(chapter_num)
     base = await asyncio.to_thread(_resolve_output_dir, output_path)
     try:
-        return await asyncio.to_thread(_get_chapter_diff_sync, base, cnum)
+        return await asyncio.to_thread(_get_chapter_diff_sync, base, cnum,
+                                       include_texts)
     except KeyError as e:
         raise HTTPException(404, str(e)) from e
     except ProgressUnreadable as e:
