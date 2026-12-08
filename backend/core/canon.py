@@ -13,7 +13,10 @@
   （`extract_canon_updates` + `apply_canon_extract`），伏笔状态机由此
   从「未回收」推进到「已回收」；抽取失败不影响批次交付。
 
-**未落地范围（🟡）**：人物关系网与地点/物品档案（仍不在本期范围）。
+**关系与台账（R2 §3.1 最小形态）**：人物条目带 relations（对方→
+{type, chapter, history}），抽取走 relation_updates 独立通道，不再
+挤进 status 被覆盖；地点/物品合为 assets 台账（name/holder/status/
+chapter），随剩余预算注入。不追求图结构遍历。
 """
 
 from __future__ import annotations
@@ -39,7 +42,29 @@ FORESHADOW_FIELDS = ("id", "description", "planted_chapter", "resolved_chapter",
 
 
 def empty_canon() -> dict:
-    return {"version": 1, "persons": [], "foreshadows": []}
+    return {"version": 1, "persons": [], "foreshadows": [], "assets": []}
+
+
+def upsert_asset(canon: dict, *, name: str, holder: str = "",
+                 status: str = "", chapter: str | None = None) -> dict:
+    """登记或更新地点/物品台账条目（R2 §3.1 最小形态，按名去重）。"""
+    name = str(name).strip()
+    if not name:
+        raise ValueError("台账条目名不能为空")
+    entry = next((a for a in canon.setdefault("assets", [])
+                  if a.get("name") == name), None)
+    if entry is None:
+        entry = {"name": name, "holder": holder, "status": status,
+                 "chapter": str(chapter) if chapter is not None else ""}
+        canon["assets"].append(entry)
+    else:
+        if holder:
+            entry["holder"] = holder
+        if status:
+            entry["status"] = status
+        if chapter is not None:
+            entry["chapter"] = str(chapter)
+    return entry
 
 
 def _canon_dir(output_path: Path) -> Path:
@@ -74,6 +99,7 @@ def load_canon(output_path: Path) -> dict:
         p.setdefault("identity", "")
         p.setdefault("status", "")
         p.setdefault("status_history", [])
+        p.setdefault("relations", {})
         p.setdefault("chapters", [])
         # R2-11 旧档迁移：由完整 chapters 列表回填首/最近/次数后瘦身
         if "appearances" not in p:
@@ -87,6 +113,7 @@ def load_canon(output_path: Path) -> dict:
         nums = [int(str(f.get("id") or "")[1:]) for f in data.get("foreshadows") or []
                 if str(f.get("id") or "")[1:].isdigit()]
         data["next_fid"] = max(nums) if nums else len(data.get("foreshadows") or [])
+    data.setdefault("assets", [])
     if not isinstance(data.get("foreshadows"), list):
         data["foreshadows"] = []
     for f in data["foreshadows"]:
@@ -269,11 +296,16 @@ _EXTRACT_PROMPT = """你是小说设定档案员。根据下面给出的本批�
 {"new_persons":[{"name":"姓名","aliases":["别名"],"identity":"身份","status":"当前状态"}],
  "person_updates":[{"name":"已有人物姓名","identity":"新身份（无变化可省略）","status":"新状态"}],
  "new_foreshadows":[{"description":"伏笔描述（一句话）"}],
- "resolved_foreshadows":[{"id":"伏笔编号（如 f3）","partial":false}]}
+ "resolved_foreshadows":[{"id":"伏笔编号（如 f3）","partial":false}],
+ "relation_updates":[{"name":"人物姓名","target":"对方姓名","type":"当前关系（如 结盟/反目/师徒）"}],
+ "new_assets":[{"name":"重要地点或物品名","holder":"持有者或所在（人物名/地点）","status":"当前状态"}],
+ "asset_updates":[{"name":"已有地点或物品名","holder":"新持有者（无变化可省略）","status":"新状态"}]}
 
 规则：
 - 只记录正文里确实出现/发生的内容，不要推测、不要剧透后文；
 - new_persons 只列现有档案里没有的人物；已有人物的新状态走 person_updates；
+- 人物之间关系发生变化（结盟、反目、决裂、和解等）走 relation_updates，
+  不要把关系挤进 status；
 - resolved_foreshadows 只列在本批正文里被明确回收/揭晓的既有伏笔，
   必须回报下方清单里的编号 id；一条伏笔只揭晓了一部分时标 "partial":true；
   实在对应不上编号时才给 {"description":"与既有伏笔相同或近似的描述"}。
@@ -352,11 +384,38 @@ def parse_canon_extract(text: str) -> dict | None:
                 out.append(entry)
         return out
 
+    def _relations(key: str) -> list[dict]:
+        out = []
+        for item in (data.get(key) or [])[:20]:
+            if not isinstance(item, dict):
+                continue
+            name = _clean_str(item.get("name"), 40)
+            target = _clean_str(item.get("target"), 40)
+            rtype = _clean_str(item.get("type"), 40)
+            if name and target and rtype:
+                out.append({"name": name, "target": target, "type": rtype})
+        return out
+
+    def _assets(key: str) -> list[dict]:
+        out = []
+        for item in (data.get(key) or [])[:20]:
+            if not isinstance(item, dict):
+                continue
+            name = _clean_str(item.get("name"), 60)
+            if name:
+                out.append({"name": name,
+                            "holder": _clean_str(item.get("holder"), 60),
+                            "status": _clean_str(item.get("status"), 120)})
+        return out
+
     return {
         "new_persons": _persons("new_persons", True),
         "person_updates": _persons("person_updates", False),
         "new_foreshadows": _foreshadows("new_foreshadows"),
         "resolved_foreshadows": _foreshadows("resolved_foreshadows"),
+        "relation_updates": _relations("relation_updates"),
+        "new_assets": _assets("new_assets"),
+        "asset_updates": _assets("asset_updates"),
     }
 
 
@@ -367,7 +426,8 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
     置 status=resolved 并记回收章——状态机由此推进。
     """
     stats = {"new_persons": 0, "person_updates": 0,
-             "new_foreshadows": 0, "resolved_foreshadows": 0, "pending_updates": 0}
+             "new_foreshadows": 0, "resolved_foreshadows": 0, "pending_updates": 0,
+             "relation_updates": 0, "assets": 0}
     if not extract:
         return stats
 
@@ -436,6 +496,39 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
     for item in extract.get("resolved_foreshadows") or []:
         if _advance_foreshadow(canon, item, str(chapter_id)):
             stats["resolved_foreshadows"] += 1
+    index = _index()
+    for item in extract.get("relation_updates") or []:
+        person = index.get(item["name"])
+        if person is None:
+            canon.setdefault("pending_updates", []).append(
+                {"kind": "relation", **item, "chapter": str(chapter_id)})
+            stats["pending_updates"] += 1
+            logger.warning(f"[canon] 关系更新未命中已知人物，转待确认队列: {item['name']}")
+            continue
+        relations = person.setdefault("relations", {})
+        rel = relations.get(item["target"])
+        if rel is None:
+            relations[item["target"]] = {
+                "type": item["type"], "chapter": str(chapter_id),
+                "history": [{"chapter": str(chapter_id), "type": item["type"]}]}
+        elif rel.get("type") != item["type"]:
+            rel["type"] = item["type"]
+            rel["chapter"] = str(chapter_id)
+            rel.setdefault("history", []).append(
+                {"chapter": str(chapter_id), "type": item["type"]})
+            del rel["history"][:-5]
+        stats["relation_updates"] += 1
+    for item in extract.get("new_assets") or []:
+        before = len(canon.get("assets") or [])
+        upsert_asset(canon, name=item["name"], holder=item.get("holder", ""),
+                     status=item.get("status", ""), chapter=str(chapter_id))
+        if len(canon.get("assets") or []) > before:
+            stats["assets"] += 1
+    for item in extract.get("asset_updates") or []:
+        if any(a.get("name") == item["name"] for a in canon.get("assets") or []):
+            upsert_asset(canon, name=item["name"], holder=item.get("holder", ""),
+                         status=item.get("status", ""), chapter=str(chapter_id))
+            stats["assets"] += 1
     return stats
 
 
@@ -565,7 +658,19 @@ def _person_line(p: dict) -> str:
                     f"最近章={p.get('last_chapter') or '—'}，共{p['appearances']}次")
     else:
         chapters = "、".join(str(c) for c in p.get("chapters") or []) or "—"
-    return f"- **{p['name']}**{alias_part}：身份={identity}；状态={status}；出场={chapters}"
+    rel_part = ""
+    relations = p.get("relations") or {}
+    if relations:
+        rel_part = "；关系=" + "、".join(
+            f"{t}:{r.get('type')}" for t, r in list(relations.items())[:4])
+    return (f"- **{p['name']}**{alias_part}：身份={identity}；状态={status}；"
+            f"出场={chapters}{rel_part}")
+
+
+def _asset_line(a: dict) -> str:
+    holder = a.get("holder") or "—"
+    status = a.get("status") or "—"
+    return f"- **{a['name']}**：持有/所在={holder}；状态={status}；最近章={a.get('chapter') or '—'}"
 
 
 def _chapter_num(raw: object) -> int | None:
@@ -599,6 +704,12 @@ def render_markdown(canon: dict) -> str:
         lines.extend(_foreshadow_line(f) for f in canon["foreshadows"])
     else:
         lines.append("- （暂无伏笔记录）")
+    lines.append("")
+    lines.append("## 地点 / 物品台账")
+    if canon.get("assets"):
+        lines.extend(_asset_line(a) for a in canon["assets"])
+    else:
+        lines.append("- （暂无台账记录）")
     return "\n".join(lines) + "\n"
 
 
@@ -715,4 +826,13 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     if f_sel:
         block.append(f_header)
         block.extend(f_sel)
+    # 地点/物品台账用剩余预算注入（不占人物/伏笔预留）
+    assets = canon.get("assets") or []
+    if assets and total < budget_chars:
+        a_header = "【地点物品台账（保持持有关系与状态一致）】"
+        a_sel, a_used = _select([_asset_line(a) for a in assets], a_header,
+                                budget_chars - total)
+        if a_sel:
+            block.append(a_header)
+            block.extend(a_sel)
     return "\n".join(block)

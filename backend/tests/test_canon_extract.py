@@ -32,7 +32,8 @@ def test_apply_extract_full_cycle():
     stats = canon.apply_canon_extract(c, ex, "7")
     assert stats == {"new_persons": 1, "person_updates": 0,
                      "new_foreshadows": 1, "resolved_foreshadows": 1,
-                     "pending_updates": 0}
+                     "pending_updates": 0,
+                     "relation_updates": 0, "assets": 0}
     f = next(x for x in c["foreshadows"] if "玉佩" in x["description"])
     assert f["status"] == "resolved" and f["resolved_chapter"] == "7"
     p = c["persons"][0]
@@ -159,3 +160,34 @@ def test_synonym_new_foreshadow_deduped():
         c, {"new_foreshadows": [{"description": "玉佩来历未明"}]}, "4")
     assert stats["new_foreshadows"] == 0
     assert len(c["foreshadows"]) == 1
+
+
+# ---------- R2 §3.1：relations / assets 最小台账 ----------
+
+def test_relation_updates_survive_unrelated_status_change():
+    c = canon.empty_canon()
+    canon.upsert_person(c, name="苏晚", chapter="1")
+    canon.upsert_person(c, name="沈砚", chapter="1")
+    canon.apply_canon_extract(
+        c, {"relation_updates": [{"name": "苏晚", "target": "沈砚", "type": "结盟"}]}, "5")
+    canon.apply_canon_extract(
+        c, {"relation_updates": [{"name": "苏晚", "target": "沈砚", "type": "反目"}]}, "9")
+    canon.apply_canon_extract(
+        c, {"person_updates": [{"name": "苏晚", "status": "左臂受伤"}]}, "10")
+    p = next(x for x in c["persons"] if x["name"] == "苏晚")
+    rel = p["relations"]["沈砚"]
+    assert rel["type"] == "反目"
+    assert [h["type"] for h in rel["history"]] == ["结盟", "反目"]
+    assert "沈砚:反目" in canon.build_canon_context(c)
+
+
+def test_assets_ledger_roundtrip():
+    c = canon.empty_canon()
+    stats = canon.apply_canon_extract(
+        c, {"new_assets": [{"name": "半本账册", "holder": "沈砚", "status": "缺后半部"}]}, "5")
+    assert stats["assets"] == 1
+    canon.apply_canon_extract(
+        c, {"asset_updates": [{"name": "半本账册", "holder": "苏晚", "status": ""}]}, "8")
+    a = c["assets"][0]
+    assert a["holder"] == "苏晚" and a["chapter"] == "8"
+    assert "半本账册" in canon.render_markdown(c)

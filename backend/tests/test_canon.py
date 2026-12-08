@@ -15,7 +15,7 @@ def _out(tmp_path: Path) -> Path:
 
 def test_load_missing_file_returns_empty_skeleton(tmp_path):
     loaded = canon.load_canon(_out(tmp_path))
-    assert loaded == {"version": 1, "persons": [], "foreshadows": []}
+    assert loaded == {"version": 1, "persons": [], "foreshadows": [], "assets": []}
 
 
 def test_save_and_load_roundtrip(tmp_path):
