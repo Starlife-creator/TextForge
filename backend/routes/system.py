@@ -61,26 +61,12 @@ def _path(name: str) -> Path:
 
 
 def _port_file() -> dict:
-    """读取 port.json（一次），供 _port/_pid/system_info 共用，避免每个请求读多遍。"""
+    """读取 port.json（一次），供 system_info 共用，避免每个请求读多遍。"""
     try:
         data = json.loads(_path("PORT_FILE").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, json.JSONDecodeError):
         return {}
-
-
-def _port() -> int:
-    try:
-        return int(_port_file().get("port") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _pid() -> int:
-    try:
-        return int(_port_file().get("pid") or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 # ---------- 后端自身 ----------

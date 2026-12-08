@@ -309,19 +309,6 @@ export function restoreVersion(port: number, outputPath: string, versionId: stri
   );
 }
 
-export function clearOutput(port: number, outputPath: string) {
-  return req<{ status: string; removed: string[] }>(port, '/api/output/clear', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ output_path: outputPath }),
-  });
-}
-
-export function inspectOutput(port: number, outputPath: string) {
-  const q = new URLSearchParams({ output_path: outputPath });
-  return req<any>(port, `/api/output/inspect?${q}`);
-}
-
 export interface ComparisonEntry {
   name: string;
   size: number;

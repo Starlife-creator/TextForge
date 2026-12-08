@@ -221,23 +221,6 @@ class ProjectDB:
             except json.JSONDecodeError:
                 return default
 
-    def set_meta(self, key: str, value: Any) -> None:
-        now = _utc_now()
-        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                """
-                INSERT INTO project_meta (key, value_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value_json = excluded.value_json,
-                    updated_at = excluded.updated_at
-                """,
-                (key, payload, now),
-            )
-            conn.commit()
-
     def verify_against_progress(self, progress: dict) -> bool | None:
         """对账（审计 M3）：DB 里记录的 progress 内容校验和是否与给定的
         progress 一致。一致 True、分叉 False、DB 尚无校验和（旧数据）None。"""

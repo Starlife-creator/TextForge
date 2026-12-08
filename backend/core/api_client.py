@@ -6,12 +6,6 @@ logger = logging.getLogger("textforge")
 # D2：流式输出节流阈值（SSE 增量最少多少字符冲刷一次），可用环境变量覆盖
 STREAM_THROTTLE = int(os.environ.get("TEXTFORGE_STREAM_THROTTLE", "80"))
 
-def pick_model(req, phase: str) -> str:
-    """P4.1 分阶段模型：models[phase] 优先，缺省回退到单一 req.model。
-    phase ∈ {diagnose, blueprint, refactor, stitch}，未配置则用全局 model，旧行为不变。"""
-    return pick_endpoint(req, phase)["model"]
-
-
 def _host_of(u: str) -> str:
     """取主机名（忽略 scheme/端口），本机回环统一成 localhost。
 

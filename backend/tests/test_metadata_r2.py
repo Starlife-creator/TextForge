@@ -1,7 +1,6 @@
 """R2-13：EPUB/DOCX 元数据与成品内嵌 AI 声明。"""
 import io
 import zipfile
-from pathlib import Path
 
 from core.document import write_chapters_docx
 from core.epub import build_epub

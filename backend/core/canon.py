@@ -37,8 +37,6 @@ CANON_MD = "canon.md"
 #: 注入提示词的档案字符预算（中文约 1 字 ≈ 1 token；占 context_window 的小份额）。
 CANON_BUDGET_CHARS = 1200
 
-PERSON_FIELDS = ("name", "aliases", "identity", "status", "chapters")
-FORESHADOW_FIELDS = ("id", "description", "planted_chapter", "resolved_chapter", "status")
 
 
 def empty_canon() -> dict:
@@ -454,9 +452,9 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
                 _set_status(known, item["status"], str(chapter_id))
             stats["person_updates"] += 1
             continue
-        entry = upsert_person(canon, name=item["name"], aliases=item.get("aliases") or [],
-                              identity=item.get("identity", ""), status=item.get("status", ""),
-                              chapter=str(chapter_id))
+        upsert_person(canon, name=item["name"], aliases=item.get("aliases") or [],
+                      identity=item.get("identity", ""), status=item.get("status", ""),
+                      chapter=str(chapter_id))
         index = _index()
         stats["new_persons"] += 1
     for item in extract.get("person_updates") or []:
