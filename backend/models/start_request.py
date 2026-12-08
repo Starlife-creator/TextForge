@@ -60,6 +60,9 @@ class StartRequest(BaseModel):
     compare_output: bool = False
     # #20 可选 EPUB 导出：成品目录额外产出 .epub（导航目录 + 粗斜体映射），默认关。
     export_epub: bool = False
+    # P2-1 去 AI 味工序：off 关（默认）/ light / standard。开启后每批
+    # 定稿前多一道「只改味不动剧情」处理，保真校验不过则保留原文。
+    polish_level: Literal["off", "light", "standard"] = "off"
     # P1.7 章快照：重构初稿(drafts)与缝合终稿(final)按逻辑章快照到
     # 02_workspace/snapshots/（原文在 split 目录，不再重复存）（默认关）
     chapter_snapshots: bool = False

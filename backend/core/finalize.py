@@ -151,6 +151,10 @@ def phase4_finalize(output_path: Path, progress: dict, req):
             for ch, text in zip(original_chapters, merged_texts, strict=False)
         ]
         try:
+            # P1-4：EPUB 首页内嵌如实 AI 参与声明
+            from core.ai_statement import build_ai_statement
+            epub_chapters = [{"id": "ai_statement", "title": "AI 参与声明",
+                              "text": build_ai_statement(progress)}] + epub_chapters
             write_epub(final_dir / f"{novel_name}_重构终稿.epub", epub_chapters,
                        title=novel_name_raw)
             progress["epub_export"] = {"status": "ok",
@@ -164,6 +168,17 @@ def phase4_finalize(output_path: Path, progress: dict, req):
                 "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             }
             logger.warning(f"[finalize] EPUB 导出失败（继续交付其他格式）: {e}", exc_info=True)
+
+    # P1-4：AI 参与声明随成品交付（独立 txt，如实标注，不可规避）
+    try:
+        from core.ai_statement import build_ai_statement
+        atomic_write_text(final_dir / f"{novel_name}_AI参与声明.txt",
+                          build_ai_statement(progress))
+        progress["ai_statement"] = {"status": "ok"}
+    except Exception as e:
+        progress["ai_statement"] = {"status": "failed",
+                                    "error": f"{type(e).__name__}: {e}"[:300]}
+        logger.warning(f"[finalize] AI 参与声明写出失败（继续）: {e}")
 
     _cleanup_backups(backup_dir)
     write_stitch_report(output_path, progress)

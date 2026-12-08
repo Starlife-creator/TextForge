@@ -284,6 +284,7 @@ _PROGRESS_DEFAULTS: dict[str, object] = {
     "chapters": [], "batches": [], "batch_qc": {}, "pre_stitch_issues": [],
     "error_logs": [], "regen_count": {}, "accepted_batches": [], "completed_files": [],
     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "estimated": False},
+    "batch_usage": {}, "polish_log": [],
     "models": {}, "config_drift": [], "auto_rewritten_batches": [],
     "auto_rewrite_count": 0, "auto_rewrite_log": [], "stitch_failures": [],
     "virtual_chapter_map": [], "cross_batch_virtual": [], "stitch_anchors": [],

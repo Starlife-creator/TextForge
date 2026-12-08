@@ -742,6 +742,8 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
         client, req, output_path, blueprint_text, progress, batch, run_id, ep,
         continuity=continuity)
     _accum_usage(progress, usage)
+    _batch_tokens = [int((usage or {}).get('prompt_tokens', 0) or 0),
+                     int((usage or {}).get('completion_tokens', 0) or 0)]
     issues = _assess_batch(req, progress, output_path, batch, chapter_texts)
 
     gates = getattr(req, "refactor_gates", {}) or {}
@@ -760,6 +762,8 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
                 client, req, output_path, blueprint_text, progress, batch, run_id, ep,
                 continuity=continuity, feedback=_quality_feedback(issues, len(batch['chapter_ids'])))
             _accum_usage(progress, usage2)
+            _batch_tokens[0] += int((usage2 or {}).get('prompt_tokens', 0) or 0)
+            _batch_tokens[1] += int((usage2 or {}).get('completion_tokens', 0) or 0)
             issues2 = _assess_batch(req, progress, output_path, batch, rewritten)
             keep_rewrite = _issue_weight(issues2) <= _issue_weight(issues)
             if keep_rewrite:
@@ -776,6 +780,35 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
             progress.setdefault('auto_rewrite_log', []).append({
                 "batch_id": batch.get('batch_id'), "error": str(e)[:200], "kept": "original",
             })
+
+    # P2-1：去 AI 味工序（可选，默认关）。保真校验不过/调用失败保留原文。
+    _polish_level = getattr(req, "polish_level", "off")
+    if _polish_level and _polish_level != "off":
+        try:
+            from core.polish import polish_chapter_texts
+            _names = tuple((getattr(req, "name_map", {}) or {}).keys())
+            polished, usage3 = await polish_chapter_texts(
+                client, req, ep, chapter_texts, run_id,
+                level=_polish_level, names=_names)
+            if polished is not None:
+                chapter_texts = polished
+                if usage3:
+                    _accum_usage(progress, usage3)
+                    _batch_tokens[0] += int(usage3.get('prompt_tokens', 0) or 0)
+                    _batch_tokens[1] += int(usage3.get('completion_tokens', 0) or 0)
+                progress.setdefault('polish_log', []).append(
+                    {"batch_id": batch.get('batch_id'), "level": _polish_level,
+                     "kept": "polished"})
+            else:
+                progress.setdefault('polish_log', []).append(
+                    {"batch_id": batch.get('batch_id'), "level": _polish_level,
+                     "kept": "original"})
+        except Exception as e:
+            logger.warning(f"[phase3] 去味工序异常（保留原文）: {e}")
+
+    # P1-3：逐批记账，供事后成本账本（core/cost_ledger）呈现
+    progress.setdefault('batch_usage', {})[str(batch.get('batch_id'))] = {
+        "prompt_tokens": _batch_tokens[0], "completion_tokens": _batch_tokens[1]}
 
     output_files = _persist_batch_outputs(req, output_path, recon_dir, progress, batch, chapter_texts)
     progress.setdefault('batch_qc', {})[str(batch.get('batch_id'))] = issues[:MAX_BATCH_QC_ISSUES]

@@ -223,6 +223,8 @@ const chapterSnapshots = ref(false);
 // #20/P0-1：EPUB 导出（后端 finalize/export_epub 已实现，此前前端无开关、
 // 用户根本开启不了）。默认关，勾选后随 StartRequest.export_epub 下发。
 const exportEpub = ref(false);
+// P2-1：去 AI 味工序档位（off/light/standard），随 StartRequest 下发
+const polishLevel = ref<'off' | 'light' | 'standard'>('off');
 const diagnoseJson = ref('');
 const showSplit = ref(false);
 const splitChapters = ref<any[]>([]);
@@ -251,6 +253,8 @@ function flushStream() {
 
 // 统计与提示
 const usageTokens = ref({ prompt: 0, completion: 0 });
+// P1-3：事后成本账本（后端 /api/status 的 cost_ledger，逐批 token 明细）
+const costLedger = ref<any | null>(null);
 // 单价（元 / 百万 token），0 = 本地模型不计费。只在折算时使用，不发给后端、不进日志。
 const priceInput = ref(0);
 const priceOutput = ref(0);
@@ -842,6 +846,7 @@ async function fetchStatus(): Promise<boolean> {
       prompt: s.usage?.prompt_tokens || 0,
       completion: s.usage?.completion_tokens || 0,
     };
+    if (s.cost_ledger) costLedger.value = s.cost_ledger;
     if (s.summaries) summaries.value = s.summaries;
     // 用 typeof 判断而非真值：0 也是合法状态（新一轮更短、或尚未开始），
     // 真值判断会让进度条/总数残留上一轮 run 的旧数字。
@@ -1248,6 +1253,7 @@ function buildStartBody() {
     compare_output: compareOutput.value,
     chapter_snapshots: chapterSnapshots.value,
     export_epub: exportEpub.value,
+    polish_level: polishLevel.value,
     diagnose_json: diagnoseJson.value || null,
     proxy: proxy.value || null,
     ssl_verify: sslVerify.value,
@@ -2023,7 +2029,7 @@ const canStart = computed(
         </div>
 
         <details class="adv">
-          <summary>优化项：左右对照 / 章快照 / EPUB 导出 / 诊断 JSON</summary>
+          <summary>优化项：左右对照 / 章快照 / EPUB 导出 / 去 AI 味 / 诊断 JSON</summary>
           <div class="row">
             <label class="rich"
               ><input v-model="compareOutput" type="checkbox" />
@@ -2043,6 +2049,14 @@ const canStart = computed(
               ><input v-model="chapterSnapshots" type="checkbox" />
               章快照（保留重构初稿与缝合终稿）</label
             >
+          </div>
+          <div class="row">
+            <label>去 AI 味</label>
+            <select v-model="polishLevel">
+              <option value="off">关（默认）</option>
+              <option value="light">轻度（只处理明显模板腔）</option>
+              <option value="standard">标准（文风层全面处理）</option>
+            </select>
           </div>
           <div class="row">
             <label>诊断JSON目录</label>
@@ -2343,6 +2357,8 @@ const canStart = computed(
           :batch-stats="batchStats"
           :chapter-progress="chapterProgress"
           :usage-tokens="usageTokens"
+          :cost-ledger="costLedger"
+          :unit-price="unitPrice"
           :spent-text="spentText"
           :elapsed="elapsed"
           :pipeline-running="pipelineRunning"

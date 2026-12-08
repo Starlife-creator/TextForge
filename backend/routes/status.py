@@ -5,6 +5,7 @@ import asyncio, json, logging, os, re, threading
 from core.project_db import DB_FILENAME, get_project_db
 from routes import state
 from utils.progress_io import is_completed, read_progress_cached, ProgressUnreadable, get_db_sync_failure
+from core.cost_ledger import build_cost_ledger
 from utils.redact import redact
 
 router = APIRouter()
@@ -152,6 +153,8 @@ async def status(output_path: str | None = None):
         "completed": is_completed(progress),
         "blueprint_confirmed": progress.get("blueprint_confirmed", False),
         "usage": progress.get("usage", {}),
+        # P1-3：事后成本账本（逐批 token 明细，前端按单价折算金额）
+        "cost_ledger": build_cost_ledger(progress),
         # 审计 M3：双写分叉对用户可见——最近一次 DB 同步失败，或 DB
         # 校验和与当前 progress 不一致时给出提示（正常时为 None）。
         "db_sync_warning": _db_sync_warning(target, progress),
