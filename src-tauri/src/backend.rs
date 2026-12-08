@@ -13,9 +13,7 @@ pub struct BackendProcess(pub Mutex<Option<CommandChild>>);
 /// 后端 API 的调用方 token，仅存在于进程内存 + sidecar 环境变量，**从不落盘**。
 ///
 /// 落盘等于公开：任何本地进程都读得到 data\port.json。放在这里只能由同进程的
-/// 前端经 Tauri IPC 取到，其他用户的进程和浏览器里的网页都拿不到。准确口径
-/// （R2 K3）：同用户进程在部分平台（如 Linux /proc/<pid>/environ）可读进程
-/// 环境变量，本机制防跨用户与网页侧，不防同用户恶意进程。
+/// 前端经 Tauri IPC 取到，别的本地进程和浏览器里的网页都拿不到。
 static AUTH_TOKEN: OnceLock<String> = OnceLock::new();
 
 /// 生成并返回本次运行的 token（幂等）。

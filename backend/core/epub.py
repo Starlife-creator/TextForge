@@ -68,10 +68,6 @@ def _content_opf(valid: list[dict], title: str, author: str, book_id: str) -> st
             'media-type="application/xhtml+xml"/>'
         )
         spine_refs.append(f'<itemref idref="{cid}"/>')
-    import datetime as _dt
-    modified = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    creator = (f'    <dc:creator>{html.escape(author)}</dc:creator>\n'
-               if author else '')
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
@@ -80,9 +76,7 @@ def _content_opf(valid: list[dict], title: str, author: str, book_id: str) -> st
         f'    <dc:identifier id="bookid">{html.escape(book_id)}</dc:identifier>\n'
         f'    <dc:title>{html.escape(title)}</dc:title>\n'
         '    <dc:language>zh</dc:language>\n'
-        + creator +
-        # EPUB 3 规范要求 dcterms:modified，原先缺失（R2-13）
-        f'    <meta property="dcterms:modified">{modified}</meta>\n'
+        f'    <dc:creator>{html.escape(author)}</dc:creator>\n'
         '  </metadata>\n'
         '  <manifest>\n    ' + "\n    ".join(manifest_items) + "\n  </manifest>\n"
         '  <spine>\n    ' + "\n    ".join(spine_refs) + "\n  </spine>\n"

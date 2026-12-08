@@ -299,8 +299,7 @@ def _chapters_from_segments(segs) -> list:
     return chapters
 
 
-async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, dict]:
-    split_usage: dict = {}
+async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
     """单文件拆章：规则打底 → 低置信时 AI 兜底 → 人工标记优先 → 最后才兜底切段。
 
     返回 (chapters, detection)。detection 记录识别方式/置信度，供界面提示与恢复查询。
@@ -328,6 +327,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, d
         logger.info(f"[phase0] 规则置信度低（{conf['reason']}），候选行 {len(cands)} 条，尝试 AI 拆章")
         sse_emit("split_ai_start", {"reason": conf["reason"], "candidates": len(cands)}, run_id)
         starts, split_usage = await llm_detect_starts(req, cands, run_id=run_id, emit=sse_emit)
+        _accum_usage(progress, split_usage, stage="split_ai")
         if starts and len(starts) >= 2:
             candidate = split_by_line_anchors(full_text, starts)
             if len(candidate) >= 2:
@@ -348,7 +348,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, d
                      # 非高置信一律建议人工确认（配合 review_split / 前端提示）
                      "needs_review": conf.get("level") != "high"}
         logger.info(f"[phase0] 识别到 {len(chapters)} 章（方式={method}，置信={conf.get('level')}）")
-        return chapters, detection, split_usage
+        return chapters, detection
 
     # 全都失败：明确上报后按兜底段长切分（绝不静默丢结构）
     parts = max(1, (len(full_text) + FALLBACK_SEGMENT_CHARS - 1) // FALLBACK_SEGMENT_CHARS)
@@ -362,8 +362,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, d
                  "text": full_text[i:i + FALLBACK_SEGMENT_CHARS]}
                 for i in range(0, len(full_text), FALLBACK_SEGMENT_CHARS)]
     return chapters, {"mode": "fallback", "detected": 0, "confidence": "low",
-                      "reason": "未识别到章节标题", "needs_review": True,
-                      "fallback_parts": parts}, split_usage
+                      "reason": "未识别到章节标题", "needs_review": True, "fallback_parts": parts}
 
 
 async def phase0_split(req, progress, progress_path, run_id):
@@ -382,8 +381,7 @@ async def phase0_split(req, progress, progress_path, run_id):
     materialized = False
     if req.input_mode == "single_file":
         full_text = unicodedata.normalize('NFC', _read_file(input_path, req.input_format))
-        chapters, detection, split_usage = await _split_single_file(req, full_text, run_id)
-        _accum_usage(progress, split_usage, stage="split_ai")
+        chapters, detection = await _split_single_file(req, full_text, run_id)
         del full_text  # 章节切片已生成，尽早释放整本全文副本（审计 H1）
     else:
         files = sorted(
@@ -476,8 +474,7 @@ async def resplit_single_file(req, progress, progress_path, run_id):
     split_dir = output_path / "02_workspace" / "split"
     split_dir.mkdir(parents=True, exist_ok=True)
     full_text = unicodedata.normalize('NFC', _read_file(Path(req.input_path), req.input_format))
-    chapters, detection, _split_usage = await _split_single_file(req, full_text, run_id)
-    _accum_usage(progress, _split_usage, stage="split_ai")
+    chapters, detection = await _split_single_file(req, full_text, run_id)
     del full_text
     chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:

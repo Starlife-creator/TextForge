@@ -121,21 +121,10 @@ def phase4_finalize(output_path: Path, progress: dict, req):
     
     novel_name = _safe_filename(progress.get('novel_name') or '重构终稿')
     rich = bool(getattr(req, "rich_text", False))
-    # R2-13：成品元数据作者（请求字段优先，其次 progress 记录）
-    author = (getattr(req, "author", "") or progress.get("author") or "")
-    if not isinstance(author, str):
-        author = ""
-    # R2-13：声明文本只算一次，合并终稿内嵌（txt 末页/docx 首页）
-    try:
-        from core.ai_statement import build_ai_statement as _mk_stmt
-        statement_text = _mk_stmt(progress)
-    except Exception:
-        statement_text = ""
 
     if req.input_mode == "single_file":
         output_file = final_dir / f"{novel_name}_重构终稿.{output_format}"
-        _write_with_backup(output_file, merged_texts, output_format, backup_dir,
-                           rich=rich, author=author, statement=statement_text)
+        _write_with_backup(output_file, merged_texts, output_format, backup_dir, rich=rich)
     else:
         # 逐章文件名必须去非法字符 + 去重：多文件模式允许 txt/md/docx 混放，
         # 「001.txt」与「001.md」会生成同一个 重构_001.{fmt}，后者静默覆盖前者。
@@ -152,8 +141,7 @@ def phase4_finalize(output_path: Path, progress: dict, req):
             output_file = final_dir / out_name
             _write_with_backup(output_file, [text], output_format, backup_dir, rich=rich)
         output_file = final_dir / f"{novel_name}_重构终稿.{output_format}"
-        _write_with_backup(output_file, merged_texts, output_format, backup_dir,
-                           rich=rich, author=author, statement=statement_text)
+        _write_with_backup(output_file, merged_texts, output_format, backup_dir, rich=rich)
 
     # #20：勾选 export_epub 时额外产出 EPUB（导航目录 + 粗斜体映射）；失败不阻断其他格式交付。
     if getattr(req, "export_epub", False):
@@ -168,7 +156,7 @@ def phase4_finalize(output_path: Path, progress: dict, req):
             epub_chapters = [{"id": "ai_statement", "title": "AI 参与声明",
                               "text": build_ai_statement(progress)}] + epub_chapters
             write_epub(final_dir / f"{novel_name}_重构终稿.epub", epub_chapters,
-                       title=novel_name_raw, author=author)
+                       title=novel_name_raw)
             progress["epub_export"] = {"status": "ok",
                                        "generated_at": datetime.datetime.now().isoformat(timespec="seconds")}
         except Exception as e:
@@ -232,12 +220,7 @@ def write_quality_report_safely(output_path: Path, progress: dict, *,
         logger.warning(f"[finalize] 质量报告生成失败（成品照常交付）: {e}", exc_info=True)
 
 def _write_with_backup(output_file: Path, texts: list, ext: str, backup_dir: Path,
-                       *, rich: bool = False, author: str = "",
-                       statement: str = ""):
-    # R2-13：合并终稿内嵌 AI 参与声明——txt/md 放末页、docx 放首页；
-    # 逐章文件不传 statement，不受影响
-    if statement:
-        texts = ([statement] + list(texts)) if ext == "docx" else (list(texts) + [statement])
+                       *, rich: bool = False):
     if output_file.exists():
         backup_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -248,7 +231,6 @@ def _write_with_backup(output_file: Path, texts: list, ext: str, backup_dir: Pat
             i += 1
         shutil.copy2(output_file, backup_file)
     if ext == "docx":
-        write_chapters_docx(texts, str(output_file), rich=rich,
-                            title=output_file.stem, author=author or None)
+        write_chapters_docx(texts, str(output_file), rich=rich, title=output_file.stem)
     else:
         atomic_write_text(output_file, "\n\n---\n\n".join(texts))
