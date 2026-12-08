@@ -202,7 +202,7 @@ async def _stitch_common(prev_file_rel, next_file_rel, output_path, payload_base
         client, payload_base['api_url'], payload, sse_emit_fn, run_id,
         on_retry=_stitch_retry_hook, validate=_validate)
     from core.splitter import _accum_usage
-    _accum_usage(payload_base.get('progress') or {}, usage)
+    _accum_usage(payload_base.get('progress') or {}, usage, stage="stitch")
     prev_repl, next_repl = parsed["prev"], parsed["next"]
     
     return [

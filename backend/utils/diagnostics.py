@@ -21,10 +21,12 @@ import io
 import json
 import os
 import platform
+import re
 import sys
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from utils.appdir import data_dir
 from utils.progress_io import ProgressUnreadable, read_progress
@@ -37,6 +39,43 @@ MAX_LOG_LINES = 2000
 MAX_ERROR_LOGS = 100
 
 
+# ---- R2-14：路径/URL 隐私处理（诊断包是给用户转发给开发者的，
+# 本机绝对路径含用户名与目录结构，此前原样入包） ----
+_HOME_PREFIX = str(Path.home())
+_USER_SEGMENT_RE = re.compile(r"(/(?:Users|home)/)[^/\\]+|([A-Za-z]:\\Users\\)[^\\]+")
+_URL_RE = re.compile(r"https?://[^\s\"'<>，。；]+")
+MAX_ERROR_ENTRY_CHARS = 500
+
+
+def _mask_path(value):
+    """把绝对路径里的主目录/用户名段替换为 ~，保留结构可读性。"""
+    if not isinstance(value, str) or not value:
+        return value
+    out = value.replace(_HOME_PREFIX, "~")
+    return _USER_SEGMENT_RE.sub(lambda m: (m.group(1) or m.group(2)) + "~", out)
+
+
+def _strip_url(url: str) -> str:
+    """URL 只留 scheme+host（路径/查询可能含书名、token 参数）。"""
+    try:
+        parts = urlsplit(url)
+        return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+    except ValueError:
+        return url
+
+
+def _sanitize_error_entry(entry):
+    """错误日志条目：字符串截断 + 路径掩码 + URL 只留 host。"""
+    if isinstance(entry, str):
+        text = _URL_RE.sub(lambda m: _strip_url(m.group(0)), _mask_path(entry))
+        return text[:MAX_ERROR_ENTRY_CHARS]
+    if isinstance(entry, dict):
+        return {k: _sanitize_error_entry(v) for k, v in entry.items()}
+    if isinstance(entry, list):
+        return [_sanitize_error_entry(x) for x in entry]
+    return entry
+
+
 def _system_snapshot() -> dict:
     """运行环境快照；刻意不复制环境变量表（可能夹带密钥），只取白名单字段。"""
     return {
@@ -44,9 +83,9 @@ def _system_snapshot() -> dict:
         "python": sys.version.split()[0],
         "platform": f"{platform.system()} {platform.release()}",
         "machine": platform.machine(),
-        "executable": sys.executable,
-        "cwd": os.getcwd(),
-        "app_dir": str(data_dir()),
+        "executable": _mask_path(sys.executable),
+        "cwd": _mask_path(os.getcwd()),
+        "app_dir": _mask_path(str(data_dir())),
         "debug": os.environ.get("TEXTFORGE_DEBUG", "0") == "1",
     }
 
@@ -80,13 +119,14 @@ def _progress_summary(output_dir: Path) -> dict | None:
     summary = {
         "novel_name": prog.get("novel_name"),
         "current_phase": prog.get("current_phase"),
-        "input_path": prog.get("input_path"),
+        "input_path": _mask_path(prog.get("input_path")),
         "input_mode": prog.get("input_mode"),
         "total_chapters": len(prog.get("chapters") or []),
         "batches_total": len(batches),
         "batches_phase3_done": sum(1 for b in batches if b.get("status") == "phase3_done"),
         "usage": prog.get("usage") or {},
-        "error_logs": (prog.get("error_logs") or [])[-MAX_ERROR_LOGS:],
+        "error_logs": [_sanitize_error_entry(e)
+                       for e in (prog.get("error_logs") or [])[-MAX_ERROR_LOGS:]],
         "regen_chapters": list((prog.get("regen_count") or {}).keys()),
         "quality_report_status": quality.get("status") if isinstance(quality, dict) else None,
         "config_drift": redact(prog.get("config_drift") or []),
@@ -158,7 +198,7 @@ def build_diagnostic_bundle(output_dir: str | os.PathLike | None = None,
     manifest = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "version": VERSION,
-        "source_output_dir": str(out_dir) if out_dir else None,
+        "source_output_dir": _mask_path(str(out_dir)) if out_dir else None,
         "members": sorted(set(members) | {"manifest.json", "README.md"}),
         "member_bytes": {name: len(blob) for name, blob in members.items()},
         "notes": [

@@ -172,13 +172,16 @@ def _chunks(cands, payload_chars=CAND_PAYLOAD_CHARS):
         yield cur
 
 
-async def llm_detect_starts(req, candidates, *, run_id=None, emit=None) -> list | None:
-    """让 LLM 从候选行里挑章节起点，返回**已在原文里校验过**的行号列表。
+async def llm_detect_starts(req, candidates, *, run_id=None, emit=None):
+    """让 LLM 从候选行里挑章节起点，返回 (行号列表, usage)。
 
-    失败（网络/解析不出/无候选）返回 None，由调用方退回规则或人工确认。
+    失败（网络/解析不出/无候选）行号列表为 None，由调用方退回规则
+    或人工确认；usage 为各块调用的累计消耗，失败也要回传供记账
+    （R2-04：原先 usage 被直接丢弃，AI 拆章整段缺账）。
     """
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0}
     if not candidates:
-        return None
+        return None, total_usage
     ep = pick_endpoint(req, "diagnose")
     found = set()
     any_ok = False
@@ -194,7 +197,11 @@ async def llm_detect_starts(req, candidates, *, run_id=None, emit=None) -> list 
                 "stream": True,
             }
             try:
-                text, _, _ = await call_with_retry(client, ep["api_url"], payload, emit, run_id)
+                text, usage, _ = await call_with_retry(client, ep["api_url"], payload, emit, run_id)
+                for key in ("prompt_tokens", "completion_tokens"):
+                    total_usage[key] += int((usage or {}).get(key, 0) or 0)
+                if (usage or {}).get("estimated"):
+                    total_usage["estimated"] = True
             except Exception as e:
                 logger.warning(f"[ai-split] 调用失败（忽略该块）: {str(e)[:160]}")
                 continue
@@ -207,8 +214,8 @@ async def llm_detect_starts(req, candidates, *, run_id=None, emit=None) -> list 
             # 否则丢弃（防止模型凭空编号，把边界定到正文中间）。
             found |= {n for n in starts if n in valid}
     if not any_ok:
-        return None
-    return sorted(found)
+        return None, total_usage
+    return sorted(found), total_usage
 
 
 def split_by_line_anchors(text: str, starts):

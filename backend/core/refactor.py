@@ -62,6 +62,12 @@ class ChapterBreakMissingError(RetryableBusinessError):
     pass
 
 async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_batch_ready=None):
+    # R2-10 防线：阶段名不认识（旧文件未经迁移直达此处）时响亮失败，
+    # 不带着 phase_index=-1 的错误续跑决策往下跑
+    if state.phase_index(progress.get("current_phase")) < 0:
+        raise RetryableBusinessError(
+            f"未知阶段名 current_phase={progress.get('current_phase')!r}，"
+            "请先经 progress 迁移（migrate_progress）归一后再续跑")
     output_path = Path(req.output_path)
     recon_dir = output_path / "02_workspace/reconstructed"
     recon_dir.mkdir(parents=True, exist_ok=True)
@@ -212,11 +218,17 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 # 逐章验收门：开启时每个批次重构稿产出后暂停，等待用户验收再继续
                 if gates.get("require_chapter_accept"):
                     await _wait_batch_accept(progress, progress_path, batch, output_path, run_id)
+                # R2-07：逐批落盘。同波后排批次 raise 穿透时，本批的
+                # phase3_done/batch_usage/batch_qc 已在盘上，续跑不再
+                # 整批重跑重复计费（原先 _save_progress 只在整波处理
+                # 完后执行，波内一败全波已完成批次不落盘）。
+                await _save_progress(progress, progress_path)
 
             # 审计 H3：本波 canon 档案单点合并（load→apply→save 只做一次）
             _merge_wave_canon(output_path, wave_succeeded)
             # P1-1：本波新人物/伏笔/回收的 LLM 自动抽取（失败不影响交付）
-            await _extract_wave_canon(req, output_path, wave_succeeded, run_id)
+            await _extract_wave_canon(req, output_path, wave_succeeded, run_id,
+                                      progress=progress)
             await _save_progress(progress, progress_path)
             # 铁律8：波次间保持间隔，避免连续请求触发云端限流（间隔可配置，缺省 2s）
             if queue:
@@ -810,6 +822,21 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
     progress.setdefault('batch_usage', {})[str(batch.get('batch_id'))] = {
         "prompt_tokens": _batch_tokens[0], "completion_tokens": _batch_tokens[1]}
 
+    # R2-08 硬门：空章/缺章是 BAD 级硬伤，但 qc_block_export 默认关，
+    # 原先这类批次照样标 phase3_done、一路进最终成品（真实事故：
+    # 导出成品含空章）。落盘前拦截——最终文本为空白的章、或质检报
+    # missing_chapter 的章存在时，不落盘、不标 done，抛可恢复错误，
+    # 续跑重跑本批。注意直接查最终文本（去味工序在质检后改文本）。
+    empty_ids = [cid for cid, t in chapter_texts.items() if not (t or "").strip()]
+    missing_ids = [i.get("chapter_id") for i in issues
+                   if i.get("code") == "missing_chapter"
+                   and i.get("severity") == "bad"]
+    if empty_ids or missing_ids:
+        raise RetryableBusinessError(
+            f"批次 {batch.get('batch_id')} 含空章/缺章"
+            f"（空章: {empty_ids or '无'}；缺章: {missing_ids or '无'}），"
+            "已拦截交付，续跑将重跑本批")
+
     output_files = _persist_batch_outputs(req, output_path, recon_dir, progress, batch, chapter_texts)
     progress.setdefault('batch_qc', {})[str(batch.get('batch_id'))] = issues[:MAX_BATCH_QC_ISSUES]
 
@@ -843,10 +870,14 @@ def _merge_wave_canon(output_path, succeeded: list) -> None:
         logger.warning(f"[phase3] 人物/伏笔档案波次合并失败（忽略）: {e}")
 
 
-async def _extract_wave_canon(req, output_path, succeeded: list, run_id) -> None:
+async def _extract_wave_canon(req, output_path, succeeded: list, run_id,
+                              *, progress: dict | None = None) -> None:
     """P1-1：波次结束后用 LLM 抽取本波新人物/新伏笔/状态变化/伏笔回收，
     并入 canon 台账。受 refactor_gates.canon_auto_extract 控制（默认开）；
-    抽取或并入失败只记日志，绝不影响批次交付。"""
+    抽取或并入失败只记日志，绝不影响批次交付。
+
+    R2-04：抽取调用的 usage 回传后在此入账（stage=canon），不再缺账。
+    """
     if not succeeded:
         return
     gates = getattr(req, "refactor_gates", {}) or {}
@@ -869,8 +900,11 @@ async def _extract_wave_canon(req, output_path, succeeded: list, run_id) -> None
         if not chapter_texts or last_cid is None:
             return
         canon = load_canon(output_path)
-        extract = await extract_canon_updates(
+        extract, canon_usage = await extract_canon_updates(
             req, chapter_texts, canon, run_id=run_id, emit=sse_emit)
+        if progress is not None and canon_usage:
+            from core.splitter import _accum_usage
+            _accum_usage(progress, canon_usage, stage="canon")
         if not extract:
             return
         stats = apply_canon_extract(canon, extract, last_cid)

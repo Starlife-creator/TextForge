@@ -21,11 +21,12 @@ def test_migrate_backfills_missing_defaults_and_keeps_existing():
         # 其余字段全部缺失
     }
     data, applied = migrate_progress(old)
-    assert applied == [f"backfill_defaults_v{PROGRESS_SCHEMA_VERSION}"]
+    assert applied == [f"backfill_defaults_v{PROGRESS_SCHEMA_VERSION}",
+                       "normalize_phase:phase3->phase3-1"]
     assert data["progress_schema_version"] == PROGRESS_SCHEMA_VERSION
-    # 已有值不被覆盖
+    # 已有值不被覆盖（阶段名归一是 R2-10 的例外：旧名 phase3 必须映射）
     assert data["novel_name"] == "旧书"
-    assert data["current_phase"] == "phase3"
+    assert data["current_phase"] == "phase3-1"
     assert data["chapters"] == [{"id": "1"}]
     # 回填的默认结构可用
     assert data["batches"] == []
@@ -112,3 +113,13 @@ def test_migrate_scrubs_historical_plaintext_models() -> None:
             "models": {"phase1": {"api_key": "sk-leaked-old"}}}
     out, _ = migrate_progress(data)
     assert out["models"]["phase1"]["api_key"] == "***"
+
+
+def test_save_rejects_unknown_phase(tmp_path):
+    from utils.progress_io import save_progress_dict
+    with pytest.raises(ValueError, match="未知阶段名"):
+        save_progress_dict(tmp_path / "progress.json",
+                           {"current_phase": "phase3"})
+    ok = tmp_path / "ok.json"
+    save_progress_dict(ok, {"current_phase": "phase3-1"})
+    assert json.loads(ok.read_text(encoding="utf-8"))["current_phase"] == "phase3-1"

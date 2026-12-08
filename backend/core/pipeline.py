@@ -59,7 +59,7 @@ async def phase2_blueprint(req, progress, progress_path, run_id):
                 "max_tokens": max(256, int(target_chars * 2)), "stream": True}
             map_result, map_usage, _ = await call_with_retry(
                 client, ep["api_url"], payload, None, run_id)
-            _add_usage(progress, map_usage)
+            _add_usage(progress, map_usage, stage="blueprint")
             return map_result
 
         all_summaries, _ctx_meta = await build_blueprint_context(
@@ -86,7 +86,7 @@ async def phase2_blueprint(req, progress, progress_path, run_id):
         payload = {"model": ep["model"], "messages": [{"role": "user", "content": prompt}],
             "temperature": req.temperatures.blueprint, "max_tokens": blueprint_max * 2, "stream": True}
         result, usage, _ = await call_with_retry(client, ep["api_url"], payload, sse_emit, run_id)
-        _add_usage(progress, usage)
+        _add_usage(progress, usage, stage="blueprint")
     
     atomic_write_text(story_bible, result)
     # 顺序至关重要：**先清标志，再落盘 phase2_waiting**。
@@ -114,7 +114,7 @@ async def phase2_blueprint(req, progress, progress_path, run_id):
         save_progress_dict(progress_path, progress)
 
 
-def _add_usage(progress: dict, usage: dict | None) -> None:
+def _add_usage(progress: dict, usage: dict | None, stage: str | None = None) -> None:
     """把本次调用消耗并进 progress.usage（phase2 原先完全没记账）。"""
     if not isinstance(usage, dict):
         return
@@ -126,3 +126,13 @@ def _add_usage(progress: dict, usage: dict | None) -> None:
             acc[key] = int(acc.get(key, 0) or 0) + int(usage.get(key, 0) or 0)
         except (TypeError, ValueError):
             pass
+    if usage.get("estimated"):
+        acc["estimated"] = True
+    if stage:
+        stages = progress.setdefault("stage_usage", {})
+        sacc = stages.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
+        for key in ("prompt_tokens", "completion_tokens"):
+            try:
+                sacc[key] = int(sacc.get(key, 0) or 0) + int(usage.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                pass

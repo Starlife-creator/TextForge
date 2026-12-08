@@ -586,16 +586,18 @@ def _advance_foreshadow(canon: dict, item: dict, chapter_id: str) -> bool:
 
 async def extract_canon_updates(req: object, chapter_texts: dict, canon: dict, *,
                                 run_id: str | None = None,
-                                emit: object = None) -> dict | None:
-    """调用 LLM 抽取本批章节的档案变化；任何失败返回 None（不抛）。
+                                emit: object = None):
+    """调用 LLM 抽取本批章节的档案变化，返回 (extract, usage)；不抛。
 
+    抽取失败时 extract 为 None。usage 必须回传供调用方记账——原先
+    被直接丢弃，canon 抽取（默认开启、每波一次）整段缺账（R2-04）。
     chapter_texts 为 {chapter_id: text}；正文按总预算截断后进提示词。
     调用方式与 chapter_ai.llm_detect_starts 同款（pick_endpoint +
     make_httpx_client + call_with_retry），端点取 refactor 阶段。
     """
     from core.api_client import pick_endpoint, make_httpx_client, call_with_retry
     if not chapter_texts:
-        return None
+        return None, None
     per = max(500, EXTRACT_TEXT_BUDGET_CHARS // max(1, len(chapter_texts)))
     body_parts = []
     for cid, text in chapter_texts.items():
@@ -637,15 +639,15 @@ async def extract_canon_updates(req: object, chapter_texts: dict, canon: dict, *
     try:
         async with make_httpx_client(req, api_url=ep.get("api_url"),
                                      api_key=ep["api_key"]) as client:
-            text, _usage, _attempt = await call_with_retry(
+            text, usage, _attempt = await call_with_retry(
                 client, ep["api_url"], payload, emit, run_id)
     except Exception as e:
         logger.warning(f"[canon] LLM 抽取调用失败（忽略）: {str(e)[:160]}")
-        return None
+        return None, None
     extract = parse_canon_extract(text)
     if extract is None:
         logger.warning(f"[canon] LLM 抽取输出无法解析（忽略）: {str(text)[:160]}")
-    return extract
+    return extract, usage
 
 
 def _person_line(p: dict) -> str:

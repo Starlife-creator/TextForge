@@ -2,7 +2,15 @@
 
 此前只有全局总量（progress.usage），用户事后查不到「哪一批花了
 多少」。重构阶段逐批记账（progress.batch_usage），本模块把它与
-全局总量对账成账本：逐批明细 + 其余阶段（诊断/缝合等）合计。
+全局总量对账成账本：逐批明细 + 阶段明细 + 其余。
+
+R2-04 修订：原账本只有「逐批 + other」两层，诊断/蓝图/缝合全压进
+other（实测占 78%）无明细；且 other 用 max(0,…) 钳制，账目不一致
+时差额被静默吞掉。现在：
+- progress.stage_usage（诊断/蓝图/缝合/canon 抽取/AI 拆章）单列
+  为 stages 明细；
+- other 只剩未归属的零头；若已归属合计超过总量（数据不一致），
+  other 钳到 0 的同时在 discrepancy 里如实记下差额，不再静默。
 金额折算由前端按用户单价完成，后端只给 token 数。
 """
 from __future__ import annotations
@@ -15,7 +23,8 @@ def _tokens(d: object) -> tuple[int, int]:
 
 
 def build_cost_ledger(progress: dict) -> dict:
-    total_p, total_c = _tokens((progress or {}).get("usage"))
+    progress = progress or {}
+    total_p, total_c = _tokens(progress.get("usage"))
     batches_meta = {str(b.get("batch_id")): b
                     for b in (progress.get("batches") or []) if isinstance(b, dict)}
     rows = []
@@ -32,9 +41,21 @@ def build_cost_ledger(progress: dict) -> dict:
             "prompt_tokens": p,
             "completion_tokens": c,
         })
+    stages = []
+    for stage, usage in sorted((progress.get("stage_usage") or {}).items()):
+        p, c = _tokens(usage)
+        sum_p += p
+        sum_c += c
+        stages.append({"stage": stage, "prompt_tokens": p, "completion_tokens": c})
+    other_p, other_c = total_p - sum_p, total_c - sum_c
+    discrepancy = {"prompt_tokens": max(0, -other_p),
+                   "completion_tokens": max(0, -other_c)}
     return {
         "total": {"prompt_tokens": total_p, "completion_tokens": total_c},
         "batches": rows,
-        "other": {"prompt_tokens": max(0, total_p - sum_p),
-                  "completion_tokens": max(0, total_c - sum_c)},
+        "stages": stages,
+        "other": {"prompt_tokens": max(0, other_p),
+                  "completion_tokens": max(0, other_c)},
+        "discrepancy": discrepancy,
+        "estimated": bool((progress.get("usage") or {}).get("estimated")),
     }

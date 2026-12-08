@@ -323,6 +323,15 @@ async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
     text = "".join(full_text).strip()
     if not text:
         raise EmptyContentError("API 返回空内容")
+    if not usage.get("prompt_tokens") and not usage.get("completion_tokens"):
+        # 服务端未回 usage：原先 totals 静默为 0、estimated 标志从未置位
+        # （R2-04）。按本地估算回填并明确标记 estimated=True。
+        from utils.tokens import estimate_tokens
+        prompt_text = "\n".join(
+            str(m.get("content") or "") for m in payload.get("messages") or [])
+        usage["prompt_tokens"] = estimate_tokens(prompt_text)
+        usage["completion_tokens"] = estimate_tokens(text)
+        usage["estimated"] = True
     return text, usage
 
 def _process_sse_line(line, full_text, usage):

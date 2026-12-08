@@ -124,7 +124,14 @@ def save_progress_dict(path: Path, data: dict) -> None:
 
     写后剔除该路径的缓存条目：write 由 progress_lock 串行化，但读侧缓存若按旧
     mtime/size 命中，会在同一秒快速连写时返回上一版内容。
+
+    R2-10：落盘前断言 current_phase 合法——写进一个 PHASE_ORDER 不
+    认识的阶段名等于把续跑决策埋雷，宁可在此响亮失败。
     """
+    phase = data.get("current_phase") if isinstance(data, dict) else None
+    if phase and phase not in KNOWN_PHASES:
+        raise ValueError(
+            f"拒绝落盘未知阶段名 current_phase={phase!r}（合法值见 KNOWN_PHASES）")
     p = Path(path)
     atomic_write_json(p, data, pretty=False, sync=True)
     with _CACHE_LOCK:
@@ -284,7 +291,7 @@ _PROGRESS_DEFAULTS: dict[str, object] = {
     "chapters": [], "batches": [], "batch_qc": {}, "pre_stitch_issues": [],
     "error_logs": [], "regen_count": {}, "accepted_batches": [], "completed_files": [],
     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "estimated": False},
-    "batch_usage": {}, "polish_log": [],
+    "batch_usage": {}, "stage_usage": {}, "polish_log": [],
     "models": {}, "config_drift": [], "auto_rewritten_batches": [],
     "auto_rewrite_count": 0, "auto_rewrite_log": [], "stitch_failures": [],
     "virtual_chapter_map": [], "cross_batch_virtual": [], "stitch_anchors": [],
@@ -292,6 +299,29 @@ _PROGRESS_DEFAULTS: dict[str, object] = {
     "current_processing_batch": 0, "fix_list": [], "blueprint_confirmed": False,
     "blueprint_user_edited": False, "completed": False, "refactor_mode": "full_rewrite",
     "refactor_gates": {}, "forbidden_canon": [], "name_map": {},
+}
+
+
+# R2-10：合法阶段名集合（与 routes/state.py 的 PHASE_ORDER 保持同步；
+# utils 不能反向 import routes，故在此镜像一份，改一处必须改两处）。
+KNOWN_PHASES = frozenset({
+    "phase0", "phase0_confirm", "phase1", "phase1_fixreview",
+    "phase2", "phase2_waiting", "phase3_accept", "phase3_qc",
+    "phase3-1", "phase4",
+})
+
+# 历史阶段名 → 现行名。旧版把重构阶段记作 "phase3"，现行 PHASE_ORDER
+# 里只有 "phase3-1"；不归一的话 phase_index 返回 -1，phase_passed()
+# 全错、续跑决策失效（R2-10）。
+_LEGACY_PHASE_MAP = {
+    "phase3": "phase3-1",
+    "phase3_1": "phase3-1",
+    "phase3.1": "phase3-1",
+    "phase0-confirm": "phase0_confirm",
+    "phase1-fixreview": "phase1_fixreview",
+    "phase2-waiting": "phase2_waiting",
+    "phase3-accept": "phase3_accept",
+    "phase3-qc": "phase3_qc",
 }
 
 
@@ -315,6 +345,11 @@ def migrate_progress(data: dict) -> tuple[dict, list[str]]:
             if key not in data or data[key] is None:
                 data[key] = copy.deepcopy(default)
         data["progress_schema_version"] = PROGRESS_SCHEMA_VERSION
+    # R2-10：阶段名归一与 schema 版本无关，每个旧文件都要过
+    phase = data.get("current_phase")
+    if isinstance(phase, str) and phase in _LEGACY_PHASE_MAP:
+        data["current_phase"] = _LEGACY_PHASE_MAP[phase]
+        applied.append(f"normalize_phase:{phase}->{data['current_phase']}")
     # 历史明文一次性清洗：修复前写出的 progress.json 里 models[*].api_key 等
     # 字段是明文落盘的，迁移时就地脱敏，避免跨进程重启后仍从磁盘读回明文。
     scrub_models(data)

@@ -35,9 +35,41 @@ def _append_boot_log(port: int, text: str) -> None:
         pass
 
 
+def _existing_instance(port_file) -> dict | None:
+    """R2-09：port.json 指向的旧实例还活着（端口可连）时返回其内容。
+
+    原先第二个实例无条件 unlink+重写 port.json 抢占端口文件，而它
+    没有 TEXTFORGE_TOKEN 环境变量，所有请求 401、整个应用变砖。
+    探测方式用 TCP 连接而非 os.kill(pid, 0)——后者在 Windows 上
+    会 TerminateProcess 误杀旧实例。
+    """
+    import json
+    try:
+        data = json.loads(port_file.read_text(encoding="utf-8"))
+        old_port = int(data.get("port") or 0)
+    except Exception:
+        return None
+    if not old_port:
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", old_port), timeout=0.5):
+            return data
+    except OSError:
+        return None
+
+
 if __name__ == "__main__":
     dev_port = os.environ.get("TEXTFORGE_DEV_PORT")
     try:
+        from utils.appdir import ensure_data_dir
+        # 端口文件必须和 Rust 外壳读的是**同一个**路径，否则前端永远等不到端口。
+        # 两边都经由 appdir 解析（便携包 = exe 旁 data/，否则 %APPDATA%）。
+        PORT_FILE = ensure_data_dir() / "port.json"
+        alive = _existing_instance(PORT_FILE)
+        if alive is not None:
+            _append_boot_log(int(alive.get("port") or 0),
+                             f"another instance alive pid={alive.get('pid')}; exiting")
+            sys.exit(0)
         if IS_DEBUG and dev_port:
             sock = _bind_socket(int(dev_port))
         else:
@@ -47,10 +79,6 @@ if __name__ == "__main__":
         _append_boot_log(port, "booting")
 
         from utils.atomic import atomic_write_json
-        from utils.appdir import ensure_data_dir
-        # 端口文件必须和 Rust 外壳读的是**同一个**路径，否则前端永远等不到端口。
-        # 两边都经由 appdir 解析（便携包 = exe 旁 data/，否则 %APPDATA%）。
-        PORT_FILE = ensure_data_dir() / "port.json"
         if PORT_FILE.exists():
             PORT_FILE.unlink()
         atomic_write_json(PORT_FILE, {"port": port, "timestamp": time.time(), "pid": os.getpid()})

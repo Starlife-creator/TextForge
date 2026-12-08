@@ -58,7 +58,8 @@ def test_bundle_contains_expected_members(tmp_path: Path):
 
     manifest = json.loads(members["manifest.json"])
     assert set(manifest["members"]) == expected
-    assert manifest["source_output_dir"] == str(out)
+    from utils.diagnostics import _mask_path
+    assert manifest["source_output_dir"] == _mask_path(str(out))
 
     summary = json.loads(members["progress_summary.json"])
     assert summary["current_phase"] == "phase3"
@@ -117,3 +118,16 @@ def test_quality_report_missing_is_skipped(tmp_path: Path):
     blob = build_diagnostic_bundle(out, log_path=log)
     members = _read_members(blob)
     assert "quality_report.json" not in members
+
+
+def test_path_and_url_privacy_r2():
+    from utils.diagnostics import _mask_path, _sanitize_error_entry
+    masked = _mask_path(r"C:\Users\zhangsan\AppData\Roaming\TextForge")
+    assert "zhangsan" not in masked and masked.startswith(r"C:\Users\~\AppData")
+    masked = _mask_path("/home/lisi/books/x/progress.json")
+    assert "lisi" not in masked and masked.startswith("/home/~/books")
+    entry = _sanitize_error_entry(
+        "失败 https://api.example.com/v1/chat?key=abc123 路径 /home/lisi/a.txt " + "x" * 600)
+    assert "chat" not in entry and "abc123" not in entry
+    assert "https://api.example.com" in entry
+    assert len(entry) <= 500

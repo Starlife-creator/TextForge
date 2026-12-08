@@ -101,19 +101,40 @@ def _save_docx(doc: Any, output_path: str) -> None:
         raise
 
 
+def _set_core_properties(doc, title: str | None, author: str | None) -> None:
+    """R2-13：DOCX 核心属性显式写全，不留模板默认。
+
+    原先只写 title（普通模式连 title 都没写），author/时间全是
+    python-docx 默认模板的空值，成品元数据残缺。
+    """
+    import datetime as _dt
+    cp = doc.core_properties
+    if title:
+        cp.title = title
+    if author:
+        cp.author = author
+        cp.last_modified_by = author
+    now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+    cp.created = now
+    cp.modified = now
+    cp.category = ""
+    cp.comments = ""
+    cp.keywords = ""
+
+
 def write_text_docx(text: str, output_path: str, *, rich: bool = False,
-                    title: str | None = None):
+                    title: str | None = None, author: str | None = None):
     """普通 docx 输出；rich=True 时启用标题/粗斜体渲染。"""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if rich:
         doc = Document()
-        if title:
-            doc.core_properties.title = title
+        _set_core_properties(doc, title, author)
         _append_rich_chapter(doc, text)
         _save_docx(doc, output_path)
         return
 
     doc = Document()
+    _set_core_properties(doc, title, author)
     written = 0
     for para in text.split("\n\n"):
         para = para.strip("\n")
@@ -137,14 +158,14 @@ def write_text_docx(text: str, output_path: str, *, rich: bool = False,
 
 
 def write_chapters_docx(texts: list[str], output_path: str, *, rich: bool = False,
-                        title: str | None = None):
+                        title: str | None = None, author: str | None = None):
     """按章输出 docx。富文本模式下每章另起一页；普通模式保持旧的 --- 分隔。"""
     if not rich:
-        write_text_docx("\n\n---\n\n".join(texts), output_path)
+        write_text_docx("\n\n---\n\n".join(texts), output_path,
+                        title=title, author=author)
         return
     doc = Document()
-    if title:
-        doc.core_properties.title = title
+    _set_core_properties(doc, title, author)
     for i, text in enumerate(texts):
         _append_rich_chapter(doc, text)
         if i < len(texts) - 1:

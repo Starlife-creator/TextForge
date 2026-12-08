@@ -299,7 +299,8 @@ def _chapters_from_segments(segs) -> list:
     return chapters
 
 
-async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
+async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, dict]:
+    split_usage: dict = {}
     """单文件拆章：规则打底 → 低置信时 AI 兜底 → 人工标记优先 → 最后才兜底切段。
 
     返回 (chapters, detection)。detection 记录识别方式/置信度，供界面提示与恢复查询。
@@ -326,7 +327,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
         cands = extract_candidate_lines(full_text)
         logger.info(f"[phase0] 规则置信度低（{conf['reason']}），候选行 {len(cands)} 条，尝试 AI 拆章")
         sse_emit("split_ai_start", {"reason": conf["reason"], "candidates": len(cands)}, run_id)
-        starts = await llm_detect_starts(req, cands, run_id=run_id, emit=sse_emit)
+        starts, split_usage = await llm_detect_starts(req, cands, run_id=run_id, emit=sse_emit)
         if starts and len(starts) >= 2:
             candidate = split_by_line_anchors(full_text, starts)
             if len(candidate) >= 2:
@@ -347,7 +348,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
                      # 非高置信一律建议人工确认（配合 review_split / 前端提示）
                      "needs_review": conf.get("level") != "high"}
         logger.info(f"[phase0] 识别到 {len(chapters)} 章（方式={method}，置信={conf.get('level')}）")
-        return chapters, detection
+        return chapters, detection, split_usage
 
     # 全都失败：明确上报后按兜底段长切分（绝不静默丢结构）
     parts = max(1, (len(full_text) + FALLBACK_SEGMENT_CHARS - 1) // FALLBACK_SEGMENT_CHARS)
@@ -361,7 +362,8 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
                  "text": full_text[i:i + FALLBACK_SEGMENT_CHARS]}
                 for i in range(0, len(full_text), FALLBACK_SEGMENT_CHARS)]
     return chapters, {"mode": "fallback", "detected": 0, "confidence": "low",
-                      "reason": "未识别到章节标题", "needs_review": True, "fallback_parts": parts}
+                      "reason": "未识别到章节标题", "needs_review": True,
+                      "fallback_parts": parts}, split_usage
 
 
 async def phase0_split(req, progress, progress_path, run_id):
@@ -380,7 +382,8 @@ async def phase0_split(req, progress, progress_path, run_id):
     materialized = False
     if req.input_mode == "single_file":
         full_text = unicodedata.normalize('NFC', _read_file(input_path, req.input_format))
-        chapters, detection = await _split_single_file(req, full_text, run_id)
+        chapters, detection, split_usage = await _split_single_file(req, full_text, run_id)
+        _accum_usage(progress, split_usage, stage="split_ai")
         del full_text  # 章节切片已生成，尽早释放整本全文副本（审计 H1）
     else:
         files = sorted(
@@ -473,7 +476,8 @@ async def resplit_single_file(req, progress, progress_path, run_id):
     split_dir = output_path / "02_workspace" / "split"
     split_dir.mkdir(parents=True, exist_ok=True)
     full_text = unicodedata.normalize('NFC', _read_file(Path(req.input_path), req.input_format))
-    chapters, detection = await _split_single_file(req, full_text, run_id)
+    chapters, detection, _split_usage = await _split_single_file(req, full_text, run_id)
+    _accum_usage(progress, _split_usage, stage="split_ai")
     del full_text
     chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:
@@ -608,8 +612,8 @@ async def phase1_diagnose(req, progress, progress_path, run_id):
             
             prev_context = _build_overlap(progress['chapters'], chapter_ids, output_path, overlap_limit)
             
-            # v8.8 修正：累计 usage
-            _accum_usage(progress, usage)
+            # v8.8 修正：累计 usage（R2-04：阶段归属 diagnose）
+            _accum_usage(progress, usage, stage="diagnose")
             batch['status'] = 'phase1_done'
             if batch['batch_id'] not in progress.setdefault('processed_batches', []):
                 progress['processed_batches'].append(batch['batch_id'])
@@ -645,7 +649,7 @@ def _record_diag_json_miss(progress, batch_id, run_id=None):
     }, run_id)
 
 
-def _accum_usage(progress, usage):
+def _accum_usage(progress, usage, stage: str | None = None):
     """v8.8 新增：累计 token 用量。
 
     用 setdefault 而非直接下标：init_progress 明确承诺兼容旧 run
@@ -658,6 +662,14 @@ def _accum_usage(progress, usage):
     acc.setdefault('completion_tokens', 0)
     acc['prompt_tokens'] += usage.get('prompt_tokens', 0) or 0
     acc['completion_tokens'] += usage.get('completion_tokens', 0) or 0
+    if usage.get('estimated'):
+        acc['estimated'] = True
+    if stage:
+        # R2-04：阶段归属记账，成本账本据此拆分 other 桶
+        stages = progress.setdefault('stage_usage', {})
+        sacc = stages.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
+        sacc['prompt_tokens'] += usage.get('prompt_tokens', 0) or 0
+        sacc['completion_tokens'] += usage.get('completion_tokens', 0) or 0
 
 def _find_idx(chapters, cid):
     for i, c in enumerate(chapters):

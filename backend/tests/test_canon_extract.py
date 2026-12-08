@@ -73,9 +73,11 @@ def test_extract_updates_with_mocked_llm(monkeypatch):
     req = type("R", (), {"models": {}, "api_url": "https://x/v1/chat/completions",
                          "api_key": "k", "model": "m", "proxy": None,
                          "ssl_verify": True})()
-    ex = asyncio.run(canon.extract_canon_updates(
+    ex, usage = asyncio.run(canon.extract_canon_updates(
         req, {"3": "阿箬端着茶进来。"}, canon.empty_canon()))
     assert ex is not None and ex["new_persons"][0]["name"] == "阿箬"
+    # R2-04：usage 回传供记账（原先被丢弃）
+    assert usage == {"prompt_tokens": 1, "completion_tokens": 1}
 
 
 # ---------- R2-03：identity 放开 / status 历史 / 待确认队列 ----------
