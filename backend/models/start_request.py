@@ -45,6 +45,8 @@ class StartRequest(BaseModel):
         "require_chapter_accept": False, "skip_stitch_if_smooth": False,
         "qc_block_export": False, "auto_rewrite_bad_batch": True,
         "stitch_minimal_change": True,
+        # P1-1 canon 自动抽取：每波一次 LLM 调用，失败不影响交付
+        "canon_auto_extract": True,
     })
     # P0.2 可选的禁改清单（仅非 full_rewrite 注入）
     forbidden_canon: List[str] = Field(default_factory=list, max_length=5000)

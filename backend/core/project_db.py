@@ -92,6 +92,18 @@ CREATE TABLE IF NOT EXISTS error_logs (
 """
 
 
+def progress_content_hash(progress: dict) -> str:
+    """progress 内容校验和（审计 M3）：规范化序列化后的 sha256。
+
+    与写入端共用同一序列化口径（sort_keys + 紧凑分隔符），供
+    sync_from_progress 落库、状态接口对账时比对双写是否分叉。
+    """
+    import hashlib
+    blob = json.dumps(progress, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -226,6 +238,14 @@ class ProjectDB:
             )
             conn.commit()
 
+    def verify_against_progress(self, progress: dict) -> bool | None:
+        """对账（审计 M3）：DB 里记录的 progress 内容校验和是否与给定的
+        progress 一致。一致 True、分叉 False、DB 尚无校验和（旧数据）None。"""
+        recorded = self.get_meta("_progress_sha256")
+        if not recorded:
+            return None
+        return recorded == progress_content_hash(progress)
+
     def ensure_hydrated(
         self,
         progress_loader: Callable[[Path], dict[str, Any]] | None = None,
@@ -297,6 +317,9 @@ class ProjectDB:
             }
             if stamp is not None:
                 meta_pairs["_progress_stamp"] = stamp
+            # 审计 M3：内容校验和对账——(mtime,size) 指纹理论上可碰撞，
+            # 另存 progress 内容的 sha256，供状态接口核对双写是否分叉。
+            meta_pairs["_progress_sha256"] = progress_content_hash(progress)
 
             conn.executemany(
                 """

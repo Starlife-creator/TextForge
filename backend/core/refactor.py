@@ -155,6 +155,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 for batch in wave
             ], return_exceptions=True)
 
+            wave_succeeded: list = []
             for batch, result in zip(wave, results, strict=False):
                 kind = classify_batch_result(result)
                 if kind == "overflow":
@@ -188,6 +189,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                     raise result
 
                 output_files, batch_issues = result
+                wave_succeeded.append((batch, output_files))
                 logger.info(f"[phase3] batch {batch['batch_id']} 完成 文件={output_files}"
                             + (f" 遗留质检问题={len(batch_issues)}" if batch_issues else ""))
                 sse_emit("batch_done", {"batch_id": batch['batch_id'],
@@ -211,6 +213,10 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 if gates.get("require_chapter_accept"):
                     await _wait_batch_accept(progress, progress_path, batch, output_path, run_id)
 
+            # 审计 H3：本波 canon 档案单点合并（load→apply→save 只做一次）
+            _merge_wave_canon(output_path, wave_succeeded)
+            # P1-1：本波新人物/伏笔/回收的 LLM 自动抽取（失败不影响交付）
+            await _extract_wave_canon(req, output_path, wave_succeeded, run_id)
             await _save_progress(progress, progress_path)
             # 铁律8：波次间保持间隔，避免连续请求触发云端限流（间隔可配置，缺省 2s）
             if queue:
@@ -652,7 +658,10 @@ async def _request_refactor_text(client, req, output_path, blueprint_text,
     chapter_meta = [progress['chapters'][_find_idx(progress['chapters'], cid)] for cid in chapter_ids]
     keywords = tuple(list(getattr(req, "name_map", {}) or {}) + [
         str(c.get("title") or c.get("filename") or "") for c in chapter_meta])
-    canon_context = build_canon_context(load_canon(output_path), keywords=keywords)
+    _nums = [int(str(cid).split("_")[0]) for cid in chapter_ids if str(cid).split("_")[0].isdigit()]
+    canon_context = build_canon_context(
+        load_canon(output_path), keywords=keywords,
+        current_chapter=max(_nums) if _nums else None)
     prompt = _build_refactor_prompt(
         req.refactor_mode,
         blueprint_text, req.author_style, batch_content,
@@ -771,17 +780,72 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
     output_files = _persist_batch_outputs(req, output_path, recon_dir, progress, batch, chapter_texts)
     progress.setdefault('batch_qc', {})[str(batch.get('batch_id'))] = issues[:MAX_BATCH_QC_ISSUES]
 
-    # #5：定稿后增量更新人物/伏笔档案；失败不影响批次交付（LLM 深度抽取属后续范围）。
+    # 审计 H3：canon 档案不在并发批次内各自 load→apply→save（后写覆盖
+    # 先写、且正确性靠「同步代码段不被打断」的隐含假设）。改由波次
+    # 结束后 _merge_wave_canon 单点合并，见该函数。
+    return output_files, issues
+
+
+def _merge_wave_canon(output_path, succeeded: list) -> None:
+    """波次单点合并 canon（审计 H3）：一波全部批次完成后统一执行一次
+    load → 逐批 apply → save，而不是每批在并发任务里各做一轮
+    load→apply→save。succeeded 为 [(batch, output_files), ...]，
+    章节文本从已落盘的重构稿读回。失败只记日志，不影响批次交付。"""
+    if not succeeded:
+        return
     try:
         from core.canon import load_canon, apply_batch, save_canon
         canon = load_canon(output_path)
-        for cid, text in chapter_texts.items():
-            apply_batch(canon, str(cid), text)
+        for _batch, output_files in succeeded:
+            for rel in output_files:
+                p = output_path / rel
+                try:
+                    text = p.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                cid = p.stem.removeprefix("chapter_")
+                apply_batch(canon, cid, text)
         save_canon(output_path, canon)
     except Exception as e:
-        logger.warning(f"[phase3] 人物/伏笔档案增量更新失败（忽略）: {e}")
+        logger.warning(f"[phase3] 人物/伏笔档案波次合并失败（忽略）: {e}")
 
-    return output_files, issues
+
+async def _extract_wave_canon(req, output_path, succeeded: list, run_id) -> None:
+    """P1-1：波次结束后用 LLM 抽取本波新人物/新伏笔/状态变化/伏笔回收，
+    并入 canon 台账。受 refactor_gates.canon_auto_extract 控制（默认开）；
+    抽取或并入失败只记日志，绝不影响批次交付。"""
+    if not succeeded:
+        return
+    gates = getattr(req, "refactor_gates", {}) or {}
+    if not gates.get("canon_auto_extract", True):
+        return
+    try:
+        from core.canon import (load_canon, save_canon,
+                                extract_canon_updates, apply_canon_extract)
+        chapter_texts: dict[str, str] = {}
+        last_cid = None
+        for _batch, output_files in succeeded:
+            for rel in output_files:
+                p = output_path / rel
+                try:
+                    chapter_texts[p.stem.removeprefix("chapter_")] = \
+                        p.read_text(encoding="utf-8")
+                    last_cid = p.stem.removeprefix("chapter_")
+                except OSError:
+                    continue
+        if not chapter_texts or last_cid is None:
+            return
+        canon = load_canon(output_path)
+        extract = await extract_canon_updates(
+            req, chapter_texts, canon, run_id=run_id, emit=sse_emit)
+        if not extract:
+            return
+        stats = apply_canon_extract(canon, extract, last_cid)
+        if any(stats.values()):
+            save_canon(output_path, canon)
+            logger.info(f"[phase3] canon 自动抽取并入：{stats}")
+    except Exception as e:
+        logger.warning(f"[phase3] canon 自动抽取失败（忽略）: {e}")
 
 def _find_idx(chapters, cid):
     for i, c in enumerate(chapters):

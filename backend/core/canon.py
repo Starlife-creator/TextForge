@@ -1,22 +1,26 @@
-"""#5 人物 / 伏笔档案最小闭环：项目级持久化 + 按预算注入命中条目。
+"""#5 人物 / 伏笔档案：项目级持久化 + 按预算注入命中条目 + LLM 自动抽取。
 
 现状：跨批次一致性只靠「上一章结尾」和短 memo，人物称谓、伏笔状态没有累积档案，
 长书跑到几十批后称谓漂移、伏笔忘回收只能靠人工抽读。
 
-本模块先落最小闭环（产品化深度抽取属后续范围，见模块末尾说明）：
+本模块的闭环：
 - 人物表：姓名 / 别名 / 身份 / 状态 / 出场章；
 - 伏笔表：描述 / 埋设章 / 回收章 / 状态；
 - 持久化到 `02_workspace/canon/canon.json` 与 `canon.md`；
-- 重构提示词按字符预算注入命中条目（关键词匹配优先，常驻条目补预算，未命中不占预算）。
+- 重构提示词按结构化台账摘要注入（关键词命中优先，未回收伏笔按埋设
+  先后排序并标注已埋设章数，常驻条目补预算，未命中不占预算）；
+- 每波重构后由 LLM 自动抽取新人物 / 新伏笔 / 人物状态变化 / 伏笔回收
+  （`extract_canon_updates` + `apply_canon_extract`），伏笔状态机由此
+  从「未回收」推进到「已回收」；抽取失败不影响批次交付。
 
-**未落地范围（🟡）**：LLM 自动识别新人物 / 新伏笔、状态机从「未回收」推进到「已回收」、
-人物关系网与地点/物品档案；本轮 `apply_batch` 只把已知人物的出场章追加进档案。
+**未落地范围（🟡）**：人物关系网与地点/物品档案（仍不在本期范围）。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from utils.atomic import atomic_write_json
@@ -151,16 +155,187 @@ def upsert_foreshadow(canon: dict, *, description: str, chapter: str | None = No
 
 
 def apply_batch(canon: dict, chapter_id: str, text: str) -> None:
-    """批次落盘后的增量更新：已知人物在本章出现就补记出场章。
-
-    本轮不做新人物/新伏笔的 LLM 抽取（见模块 docstring 未落地范围）。
-    """
+    """批次落盘后的增量更新：已知人物在本章出现就补记出场章。"""
     text = text or ""
     for person in canon["persons"]:
         candidates = [person["name"], *person.get("aliases", [])]
         if any(name and name in text for name in candidates):
             if str(chapter_id) not in person["chapters"]:
                 person["chapters"].append(str(chapter_id))
+
+
+# ---------------------------------------------------------------------------
+# P1-1 canon 自动化一期：LLM 自动抽取 + 伏笔状态推进
+# ---------------------------------------------------------------------------
+
+#: 抽取提示词里正文的总字符上限（按章均分截断），控制每波一次调用的成本。
+EXTRACT_TEXT_BUDGET_CHARS = 12000
+_EXTRACT_MAX_TOKENS = 1200
+
+_EXTRACT_PROMPT = """你是小说设定档案员。根据下面给出的本批章节正文与现有档案，
+抽取本批发生的档案变化，只输出一个 JSON 对象，不要输出任何解释文字。
+
+输出格式（没有的字段给空数组）：
+{"new_persons":[{"name":"姓名","aliases":["别名"],"identity":"身份","status":"当前状态"}],
+ "person_updates":[{"name":"已有人物姓名","status":"新状态"}],
+ "new_foreshadows":[{"description":"伏笔描述（一句话）"}],
+ "resolved_foreshadows":[{"description":"与现有未回收伏笔相同或近似的描述"}]}
+
+规则：
+- 只记录正文里确实出现/发生的内容，不要推测、不要剧透后文；
+- new_persons 只列现有档案里没有的人物；已有人物的新状态走 person_updates；
+- resolved_foreshadows 只列在本批正文里被明确回收/揭晓的既有伏笔。
+
+现有档案人物：{persons}
+现有未回收伏笔：{foreshadows}
+
+本批正文：
+{text}
+"""
+
+
+def _clean_str(v, limit: int) -> str:
+    return str(v or "").strip()[:limit]
+
+
+def parse_canon_extract(text: str) -> dict | None:
+    """从 LLM 输出里解析抽取 JSON；解析不出或结构不对返回 None。
+
+    容忍 ```json 围栏与前后杂字：取第一个 { 到最后一个 } 之间内容。
+    每类条目做字段清洗与数量/长度封顶，脏条目丢弃而不是整包失败。
+    """
+    if not text:
+        return None
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    def _persons(key: str, with_status: bool) -> list[dict]:
+        out = []
+        for item in (data.get(key) or [])[:20]:
+            if not isinstance(item, dict):
+                continue
+            name = _clean_str(item.get("name"), 40)
+            if not name:
+                continue
+            entry = {"name": name}
+            if with_status:
+                entry["aliases"] = [_clean_str(a, 40) for a in (item.get("aliases") or [])[:5]
+                                    if _clean_str(a, 40)]
+                entry["identity"] = _clean_str(item.get("identity"), 120)
+            entry["status"] = _clean_str(item.get("status"), 120)
+            out.append(entry)
+        return out
+
+    def _foreshadows(key: str) -> list[dict]:
+        out = []
+        for item in (data.get(key) or [])[:20]:
+            if not isinstance(item, dict):
+                continue
+            desc = _clean_str(item.get("description"), 200)
+            if desc:
+                out.append({"description": desc})
+        return out
+
+    return {
+        "new_persons": _persons("new_persons", True),
+        "person_updates": _persons("person_updates", False),
+        "new_foreshadows": _foreshadows("new_foreshadows"),
+        "resolved_foreshadows": _foreshadows("resolved_foreshadows"),
+    }
+
+
+def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
+    """把抽取结果并入档案，返回本次变更统计。
+
+    伏笔回收按描述匹配：与未回收条目描述互为子串即视为同一伏笔，
+    置 status=resolved 并记回收章——状态机由此推进。
+    """
+    stats = {"new_persons": 0, "person_updates": 0,
+             "new_foreshadows": 0, "resolved_foreshadows": 0}
+    if not extract:
+        return stats
+    known_names = {p["name"] for p in canon["persons"]}
+    for item in extract.get("new_persons") or []:
+        if item["name"] in known_names:
+            continue
+        upsert_person(canon, name=item["name"], aliases=item.get("aliases") or [],
+                      identity=item.get("identity", ""), status=item.get("status", ""),
+                      chapter=str(chapter_id))
+        known_names.add(item["name"])
+        stats["new_persons"] += 1
+    for item in extract.get("person_updates") or []:
+        for person in canon["persons"]:
+            if person["name"] == item["name"] or item["name"] in person.get("aliases", []):
+                if item.get("status"):
+                    person["status"] = item["status"]
+                    stats["person_updates"] += 1
+                break
+    for item in extract.get("new_foreshadows") or []:
+        before = len(canon["foreshadows"])
+        upsert_foreshadow(canon, description=item["description"],
+                          planted_chapter=str(chapter_id))
+        if len(canon["foreshadows"]) > before:
+            stats["new_foreshadows"] += 1
+    for item in extract.get("resolved_foreshadows") or []:
+        desc = item["description"]
+        for f in canon["foreshadows"]:
+            if f.get("status") == "resolved":
+                continue
+            if desc in f["description"] or f["description"] in desc:
+                f["status"] = "resolved"
+                f["resolved_chapter"] = str(chapter_id)
+                stats["resolved_foreshadows"] += 1
+                break
+    return stats
+
+
+async def extract_canon_updates(req, chapter_texts: dict, canon: dict, *,
+                                run_id=None, emit=None) -> dict | None:
+    """调用 LLM 抽取本批章节的档案变化；任何失败返回 None（不抛）。
+
+    chapter_texts 为 {chapter_id: text}；正文按总预算截断后进提示词。
+    调用方式与 chapter_ai.llm_detect_starts 同款（pick_endpoint +
+    make_httpx_client + call_with_retry），端点取 refactor 阶段。
+    """
+    from core.api_client import pick_endpoint, make_httpx_client, call_with_retry
+    if not chapter_texts:
+        return None
+    per = max(500, EXTRACT_TEXT_BUDGET_CHARS // max(1, len(chapter_texts)))
+    body_parts = []
+    for cid, text in chapter_texts.items():
+        body_parts.append(f"--- 第{cid}章 ---\n{(text or '')[:per]}")
+    persons = "、".join(p["name"] for p in canon.get("persons") or []) or "（无）"
+    open_f = [f["description"] for f in canon.get("foreshadows") or []
+              if f.get("status") != "resolved"]
+    # 注意：提示词含 JSON 示例花括号，不能用 str.format，逐项 replace
+    prompt = (_EXTRACT_PROMPT
+              .replace("{persons}", persons)
+              .replace("{foreshadows}", "；".join(open_f) or "（无）")
+              .replace("{text}", "\n\n".join(body_parts)))
+    ep = pick_endpoint(req, "refactor")
+    payload = {"model": ep["model"],
+               "messages": [{"role": "user", "content": prompt}],
+               "temperature": 0.1, "max_tokens": _EXTRACT_MAX_TOKENS,
+               "stream": True}
+    try:
+        async with make_httpx_client(req, api_url=ep.get("api_url"),
+                                     api_key=ep["api_key"]) as client:
+            text, _usage, _attempt = await call_with_retry(
+                client, ep["api_url"], payload, emit, run_id)
+    except Exception as e:
+        logger.warning(f"[canon] LLM 抽取调用失败（忽略）: {str(e)[:160]}")
+        return None
+    extract = parse_canon_extract(text)
+    if extract is None:
+        logger.warning(f"[canon] LLM 抽取输出无法解析（忽略）: {str(text)[:160]}")
+    return extract
 
 
 def _person_line(p: dict) -> str:
@@ -172,11 +347,21 @@ def _person_line(p: dict) -> str:
     return f"- **{p['name']}**{alias_part}：身份={identity}；状态={status}；出场章={chapters}"
 
 
-def _foreshadow_line(f: dict) -> str:
+def _chapter_num(raw) -> int | None:
+    m = re.match(r"\s*(\d+)", str(raw or ""))
+    return int(m.group(1)) if m else None
+
+
+def _foreshadow_line(f: dict, current_chapter: int | None = None) -> str:
     state = "已回收" if f.get("status") == "resolved" else "未回收"
     planted = f.get("planted_chapter") or "—"
     resolved = f.get("resolved_chapter") or "—"
-    return f"- [{state}] {f['description']}（埋设章={planted}；回收章={resolved}）"
+    age = ""
+    if f.get("status") != "resolved" and current_chapter is not None:
+        p = _chapter_num(planted)
+        if p is not None and current_chapter > p:
+            age = f"；已埋设{current_chapter - p}章未回收"
+    return f"- [{state}] {f['description']}（埋设章={planted}；回收章={resolved}{age}）"
 
 
 def render_markdown(canon: dict) -> str:
@@ -196,8 +381,11 @@ def render_markdown(canon: dict) -> str:
 
 
 def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
-                        budget_chars: int = CANON_BUDGET_CHARS) -> str:
-    """按预算注入档案条目：关键词命中优先，其余常驻条目补预算；未命中不占预算。
+                        budget_chars: int = CANON_BUDGET_CHARS,
+                        current_chapter: int | None = None) -> str:
+    """按预算注入结构化台账摘要：关键词命中优先；伏笔在命中之后按
+    「未回收且埋设最早」排序（长线伏笔最容易断，优先占预算），已回收
+    垫底；current_chapter 给出时未回收伏笔标注已埋设章数。
 
     返回空字符串表示本轮无档案可注入（空档案 / 全部未命中且预算内无常驻条目）。
     """
@@ -212,6 +400,13 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     p_rest = [p for p in persons if p not in p_hit]
     f_hit = [f for f in foreshadows if _hit(f["description"])]
     f_rest = [f for f in foreshadows if f not in f_hit]
+
+    def _f_order(f: dict):
+        resolved_rank = 1 if f.get("status") == "resolved" else 0
+        planted = _chapter_num(f.get("planted_chapter"))
+        return (resolved_rank, planted if planted is not None else 1 << 30)
+
+    f_rest.sort(key=_f_order)
 
     block: list[str] = []
     used = 0
@@ -231,5 +426,5 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     if foreshadows:
         _add("【伏笔档案（保持埋设与回收的连续性，不要剧透回收安排）】")
         for f in f_hit + f_rest:
-            _add(_foreshadow_line(f))
+            _add(_foreshadow_line(f, current_chapter))
     return "\n".join(block)

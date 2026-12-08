@@ -32,6 +32,16 @@ class ProgressUnreadable(RuntimeError):
     """progress.json 存在但无法解析/读取。"""
 
 
+# 审计 M3：DB 同步失败不能只吞进日志——记录到进程内注册表，状态接口
+# 据此向用户提示「双写分叉」；下一次同步成功即清除。
+_DB_SYNC_FAILURES: dict[Path, str] = {}
+
+
+def get_db_sync_failure(progress_path: Path) -> str | None:
+    """返回该 progress.json 最近一次 .tfproj.db 同步失败信息（无则 None）。"""
+    return _DB_SYNC_FAILURES.get(Path(progress_path))
+
+
 def _sync_project_db_safely(progress_path: Path, data: dict) -> None:
     """将 `progress.json` 镜像同步到同目录 `.tfproj.db`（非 `progress.json` 文件跳过）。"""
     p = Path(progress_path)
@@ -40,7 +50,9 @@ def _sync_project_db_safely(progress_path: Path, data: dict) -> None:
     try:
         from core.project_db import get_project_db
         get_project_db(p.parent).sync_from_progress(data, progress_path=p)
+        _DB_SYNC_FAILURES.pop(p, None)
     except Exception as e:
+        _DB_SYNC_FAILURES[p] = f"{type(e).__name__}: {e}"
         logger.warning(f"[progress_io] .tfproj.db 同步失败（progress.json 已完好）: {e}")
 
 
