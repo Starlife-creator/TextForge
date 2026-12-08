@@ -1,4 +1,4 @@
-import asyncio, json, logging
+import asyncio, json, logging, os, time
 from pathlib import Path
 from typing import Optional
 
@@ -24,6 +24,142 @@ current_output_path: Optional[str] = None
 current_req = None  # A1：运行中的 StartRequest（含 api_key，仅内存、不落盘），供单章重生成复用鉴权
 progress_lock = asyncio.Lock()
 log_listener = None
+
+# ---------------------------------------------------------------------------
+# #2 人工闸门超时与等待时长上报
+#
+# 五个人工闸门此前是模块级内存 Event + 无界 `while not event` 循环：事件丢失、
+# 前端未弹窗、刷新后 resume 未命中时任务永久挂起，除手动 stop 外无自救途径。
+# 这里登记每个闸门的进入时间戳，提供统一的 `wait_gate` 等待原语：
+#   - 超过 GATE_TIMEOUT_SECONDS（默认 24h，TEXTFORGE_GATE_TIMEOUT 可配）自动安全暂停；
+#   - 等待时长经 `/api/status` 的 `active_gate` / `waiting_seconds` 上报前端；
+#   - 超时只置 stop_requested 并把状态写进内存 progress，由 run_pipeline 的
+#     finally 统一落盘，不在这里重复写盘竞争 progress_lock。
+# ---------------------------------------------------------------------------
+
+# 闸门标识（与 /api/status、_build_resume、SSE 事件共用同一组 key）。
+GATE_BLUEPRINT = "blueprint"
+GATE_SPLIT = "split"
+GATE_FIX = "fix"
+GATE_ACCEPT = "accept"
+GATE_QC = "qc"
+
+DEFAULT_GATE_TIMEOUT_SECONDS = 24 * 3600  # 24h：人工确认通常分钟级；超时即异常挂起
+
+def _env_gate_timeout() -> float:
+    try:
+        raw = os.environ.get("TEXTFORGE_GATE_TIMEOUT", "").strip()
+        return max(1.0, float(raw or DEFAULT_GATE_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        return DEFAULT_GATE_TIMEOUT_SECONDS
+
+GATE_TIMEOUT_SECONDS = _env_gate_timeout()
+
+# gate key → monotonic 进入时间；_gate_waiting 记录当前正等待的闸门。
+_gate_enter: dict[str, float] = {}
+_gate_waiting: Optional[str] = None
+
+
+class GateTimeoutError(asyncio.CancelledError):
+    """闸门等待超时终止。
+
+    继承 CancelledError：与用户主动停止同走 run_pipeline 的「停止收尾」路径
+    （SSE stopped + finally 落盘），只是携带更具体的闸门标识供界面提示。
+    """
+
+
+def gate_enter(name: str) -> None:
+    """登记闸门进入时间（同一闸门重复进入覆盖旧时间戳）。"""
+    global _gate_waiting
+    _gate_enter[name] = time.monotonic()
+    _gate_waiting = name
+
+
+def gate_exit(name: str) -> None:
+    """注销闸门等待态；只有当前等待中的闸门才清空 _gate_waiting。"""
+    global _gate_waiting
+    _gate_enter.pop(name, None)
+    if _gate_waiting == name:
+        _gate_waiting = None
+
+
+def active_gate() -> Optional[str]:
+    """当前正等待用户确认的闸门 key；无等待返回 None。"""
+    return _gate_waiting
+
+
+def gate_wait_seconds(name: Optional[str] = None) -> float:
+    """返回某闸门（缺省为当前等待闸门）已等待的秒数，保留 1 位小数；未在等待返回 0。"""
+    key = name or _gate_waiting
+    if not key or key not in _gate_enter:
+        return 0.0
+    return round(time.monotonic() - _gate_enter[key], 1)
+
+
+def reset_gate_state() -> None:
+    """测试辅助：清空闸门内存登记。事件本身与 stop_requested 由测试按需复位。"""
+    global _gate_waiting
+    _gate_enter.clear()
+    _gate_waiting = None
+
+
+async def wait_gate(event: asyncio.Event, *, gate: str, progress: Optional[dict],
+                    progress_path=None, tick: float = 1.0,
+                    timeout: Optional[float] = None,
+                    alternative: Optional[asyncio.Event] = None,
+                    release_events: tuple[asyncio.Event, ...] = (),
+                    absorb_keys: tuple[str, ...] = ()) -> None:
+    """等待一个人工闸门，替代各循环里无界的 `while not event`。
+
+    - `absorb_keys`：闸门结束时（无论正常确认还是被停止）都要从磁盘并回内存的键。
+      放在这里而不是让每个调用方各写一遍，是因为**停止路径也必须并**：调用方一旦
+      提前抛出，`run_pipeline` 的 finally 仍会把内存 progress 整份写回磁盘，把用户
+      刚拿到 200 的确认悄悄回退掉。
+    - `alternative`：同闸门内的备选出路（如拆书预览门的「重新拆分」），它被
+      置位时同样结束等待；调用方随后按两个 Event 的状态分支处理；
+    - `stop_requested` 已置位 → 抛 asyncio.CancelledError（复用既有停止路径）；
+      **「停止优先于确认」**：/api/stop 会把所有闸门事件 set，若在此正常返回，
+      界面按了停止却会把本阶段当成已确认提交，并继续跑下一阶段（几十次模型调用）
+      才轮到下一个停止检查。
+    - 等待超过 `timeout`（缺省 GATE_TIMEOUT_SECONDS）→ 置 stop_requested、把超时
+      闸门与已等待时长记进内存 progress、释放本闸门与 `release_events`，
+      抛 GateTimeoutError；
+    - 正常确认 → 注销进入时间戳，供下一次等待重新计时。
+
+    `progress_path` 仅留作接口对称（写盘由 run_pipeline finally 统一完成）。
+    """
+    global stop_requested
+    deadline = time.monotonic() + (GATE_TIMEOUT_SECONDS if timeout is None else timeout)
+    gate_enter(gate)
+    try:
+        while not event.is_set() and not (alternative is not None and alternative.is_set()):
+            if stop_requested:
+                raise asyncio.CancelledError()
+            if time.monotonic() >= deadline:
+                stop_requested = True
+                if progress is not None:
+                    progress["gate_timed_out"] = True
+                    progress["gate_timeout_gate"] = gate
+                    progress["gate_wait_seconds"] = gate_wait_seconds(gate)
+                    progress["last_gate_timeout_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                for ev in release_events:
+                    ev.set()
+                event.set()
+                logger.warning(
+                    f"[gate] 闸门 {gate} 等待超时（{gate_wait_seconds(gate)}s），任务已安全暂停")
+                raise GateTimeoutError(f"人工闸门 {gate} 等待超时，任务已安全暂停")
+            await asyncio.sleep(tick)
+        # 出口处两件事的顺序是硬要求：先并回磁盘上的用户选择，再判停止。
+        # 这个复查**不能**放进 finally：超时分支上面已经置了 stop_requested，
+        # 放在 finally 会把 GateTimeoutError 变成 CancelledError，
+        # 于是 gate_timeout 事件、progress 里的超时留痕和界面提示全部消失。
+        if absorb_keys and progress is not None and progress_path is not None:
+            await absorb_gate_result(progress, progress_path, list(absorb_keys))
+        if stop_requested:
+            raise asyncio.CancelledError()
+    finally:
+        gate_exit(gate)
 
 # 最近一次心跳时间（ISO8601 Z）。**只在内存里维护**。
 #

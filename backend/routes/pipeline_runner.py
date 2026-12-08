@@ -1,4 +1,4 @@
-import asyncio, json, time, logging
+import asyncio, json, time, logging, hashlib
 from pathlib import Path
 from routes import state
 from routes.events import sse_emit
@@ -7,9 +7,11 @@ from core.splitter import phase0_split, phase1_diagnose
 from core.pipeline import phase2_blueprint
 from core.refactor import phase3_refactor_stitch
 from core.finalize import phase4_finalize
-from utils.atomic import atomic_write_json
+from core.project_db import checkpoint_project_db, get_project_db
+from utils.progress_io import absorb_concurrent_review_fields, save_progress_dict
+from utils.redact import redact, _mask_text, _strip_url_credentials
 from utils.version import VERSION
-from core.prompt_version import PROMPT_VERSION
+from core.prompt_registry import PROMPT_VERSION, stage_versions, load_registry
 
 logger = logging.getLogger("textforge")
 
@@ -56,7 +58,10 @@ async def run_pipeline(req, run_id: str):
         await phase2_blueprint(req, progress, progress_path, run_id)
         await check_pause(run_id)
 
-        await phase3_refactor_stitch(req, progress, progress_path, run_id)
+        await phase3_refactor_stitch(
+            req, progress, progress_path, run_id,
+            on_batch_ready=emit_batch_stream_ready,
+        )
         if state.stop_requested: raise asyncio.CancelledError()
 
         # phase4 含 docx 渲染与大量文件写盘，放入线程池避免阻塞事件循环（SSE/控制接口保持响应）
@@ -71,7 +76,9 @@ async def run_pipeline(req, run_id: str):
             progress["completed"] = True
             progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             async with state.progress_lock:
-                atomic_write_json(progress_path, progress)
+                await asyncio.to_thread(absorb_concurrent_review_fields, progress, progress_path)
+                await asyncio.to_thread(save_progress_dict, progress_path, progress)
+                await asyncio.to_thread(checkpoint_project_db, Path(req.output_path))
             logger.info(f"[run_pipeline] 进度已落盘 finished_at={progress['finished_at']}")
             # 记录历史必须在 done 事件之前，确保前端/测试拉取历史时已是完成态
             _history_record(progress_path, progress)
@@ -106,6 +113,13 @@ async def run_pipeline(req, run_id: str):
         sse_emit("error", {"kind": "gate_read_failed", "code": "progress_unreadable",
                            "message": str(e)}, run_id)
         await log_error(progress_path, e, progress)
+    except state.GateTimeoutError as e:
+        # #2 闸门超时：事件丢失/前端未弹窗导致的永久挂起由超时兜底，安全暂停并留痕。
+        logger.warning(f"[run_pipeline] 闸门超时暂停 run_id={run_id}: {e}")
+        sse_emit("gate_timeout", {"gate": progress.get("gate_timeout_gate") if progress else None,
+                                  "waiting_seconds": progress.get("gate_wait_seconds") if progress else None,
+                                  "message": str(e)}, run_id)
+        await log_error(progress_path, e, progress)
     except asyncio.CancelledError:
         logger.info(f"[run_pipeline] 已停止 run_id={run_id}")
         sse_emit("stopped", {"incomplete": True}, run_id)
@@ -134,13 +148,86 @@ async def run_pipeline(req, run_id: str):
                 progress["pipeline_running"] = False
                 progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 async with state.progress_lock:
-                    atomic_write_json(progress_path, progress)
+                    await asyncio.to_thread(absorb_concurrent_review_fields, progress, progress_path)
+                    await asyncio.to_thread(save_progress_dict, progress_path, progress)
+                    await asyncio.to_thread(checkpoint_project_db, Path(req.output_path))
                 logger.info(f"[run_pipeline] 进度已落盘 finished_at={progress['finished_at']}")
                 # 完成态已在 try 块中记录历史；失败/中止态需要在此补记
                 if not progress.get("completed"):
                     _history_record(progress_path, progress)
             except Exception:
                 logger.exception("[run_pipeline] finally 写 progress.json 失败")
+        else:
+            try:
+                await asyncio.to_thread(checkpoint_project_db, Path(req.output_path))
+            except Exception:
+                pass
+
+
+def _sync_batch_ready_in_db(
+    output_path: Path,
+    progress: dict,
+    batch: dict,
+    batch_issues: list,
+    output_files: list,
+) -> list[dict]:
+    db = get_project_db(output_path)
+    if not db.db_path.is_file():
+        db.sync_from_progress(progress, progress_path=output_path / "progress.json")
+    raw_bid = batch.get("batch_id", 0)
+    try:
+        bid = int(raw_bid)
+    except (TypeError, ValueError):
+        bid = 0
+    return db.record_batch_ready(
+        bid,
+        list(batch.get("chapter_ids") or []),
+        qc_issues=batch_issues,
+        output_files=output_files,
+    )
+
+
+async def emit_batch_stream_ready(
+    output_path: Path,
+    progress: dict,
+    batch: dict,
+    batch_issues: list,
+    output_files: list,
+    run_id: str | None,
+) -> dict:
+    """Phase 3 单批重构与内容质检落盘后，立即标记章节 `ready_for_review` 并推送 `batch_stream_ready`。"""
+    ready_rows = await asyncio.to_thread(
+        _sync_batch_ready_in_db, output_path, progress, batch, batch_issues, output_files
+    )
+    batches = progress.get("batches") or []
+    total_batches = len(batches)
+    completed_batches = sum(1 for b in batches if b.get("status") == "phase3_done")
+    batch_index = next(
+        (i for i, b in enumerate(batches) if b.get("batch_id") == batch.get("batch_id")),
+        0,
+    )
+    payload = {
+        "batch_index": batch_index,
+        "batch_id": batch.get("batch_id"),
+        "chapters": [
+            {
+                "chapter_num": r["chapter_num"],
+                "chapter_id": r["chapter_id"],
+                "title": r["title"],
+                "status": r["status"],
+                "review_status": r["review_status"],
+                "qc_issues": r["qc_issues"],
+                "regen_count": r["regen_count"],
+                "char_raw": r["char_raw"],
+                "char_refactored": r["char_refactored"],
+            }
+            for r in ready_rows
+        ],
+        "completed_batches": completed_batches,
+        "total_batches": total_batches,
+    }
+    sse_emit("batch_stream_ready", payload, run_id)
+    return payload
 
 
 async def _heartbeat_loop(progress_path: Path, progress_ref: list | None = None, interval: float = 15.0):
@@ -202,12 +289,38 @@ def _history_record(progress_path: Path, progress: dict) -> None:
         logger.warning(f"[history] 记录失败（忽略）: {e}")
 
 def _cfg_brief(value) -> str:
-    """把配置值压成一行短文本，避免把整份人名映射/模型表塞进提示。"""
+    """把配置值压成一行短文本，避免把整份人名映射/模型表塞进提示。
+
+    P0-1：序列化前先递归脱敏——分阶段模型表 models 可携带 api_key/token，
+    否则明文会进入 config_drift 差异文案、progress 与状态回传。
+    """
+    value = redact(value)
     if isinstance(value, (dict, list)):
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     else:
         text = str(value)
     return text if len(text) <= 120 else text[:117] + "..."
+
+
+def _fingerprint(value) -> str:
+    """结构指纹：敏感键（api_key/token 等）取 sha256(str(v))[:8]，非敏感键取原值。
+
+    与 _cfg_brief 的区别：brief 先 redact 成 *** 再比，于是「只换密钥不换模型」
+    两侧都是 ***、比较相等、漂移漏报。指纹保留敏感键的「不同」（哈希不同即可检出），
+    但哈希是单向的——明文既不落盘也不回传，满足 P0-1。
+    """
+    from utils.redact import _is_sensitive_key
+    def walk(v):
+        if isinstance(v, dict):
+            return {
+                k: (hashlib.sha256(str(val).encode("utf-8")).hexdigest()[:8]
+                    if _is_sensitive_key(k) else walk(val))
+                for k, val in v.items()
+            }
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+    return json.dumps(walk(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _config_drift(existing: dict, req) -> list[str]:
@@ -227,16 +340,34 @@ def _config_drift(existing: dict, req) -> list[str]:
         ("context_window", req.context_window, "上下文窗口"),
     ):
         prev = old.get(key)
-        if prev is not None and str(prev) != str(cur):
-            diffs.append(f"{label}：{prev} → {cur}")
+        # §4-6：api_url 落盘时被遮成 `https://***:***@host/v1`，而这里的 cur 是原始
+        # `https://u:pw@host/v1`。两边都先剥掉凭据段再比，否则每次续跑都误报
+        # 「API 地址已变更」—— 那是掩码引入的假漂移，比漏报更伤（用户会以为配置被改）。
+        if key == "api_url":
+            same = _strip_url_credentials(str(prev)) == _strip_url_credentials(str(cur))
+        else:
+            same = str(prev) == str(cur)
+        if prev is not None and not same:
+            # 文案同样要过 _mask_text：cur 是 req 里的原始值，可能带内嵌口令，
+            # 而这段差异会进 progress.json 的 config_drift 并随 /api/status 回传。
+            diffs.append(f"{label}：{_mask_text(str(prev))} → {_mask_text(str(cur))}")
     if existing.get("input_path") and req.input_path and \
             str(existing["input_path"]) != str(req.input_path):
         diffs.append(f"输入路径已变更（{existing['input_path']} → {req.input_path}）")
 
-    # 提示词版本只影响尚未生成的阶段；旧 progress 没有该字段时无法判断，跳过。
-    prev_pv = existing.get("prompt_version")
-    if prev_pv and str(prev_pv) != PROMPT_VERSION:
-        diffs.append(f"提示词版本：{prev_pv} → {PROMPT_VERSION}")
+    # #7：逐阶段比对提示词版本；新 progress 存 prompt_versions 映射。
+    prev_versions = existing.get("prompt_versions") or {}
+    current_versions = stage_versions()
+    if prev_versions:
+        for stage, cur in current_versions.items():
+            prev = prev_versions.get(stage)
+            if prev is not None and str(prev) != str(cur):
+                diffs.append(f"提示词·{stage}：{prev} → {cur}")
+    else:
+        # 旧 progress 只有全局串：保留兼容比对；没有该字段则跳过（无法判断）。
+        prev_pv = existing.get("prompt_version")
+        if prev_pv and str(prev_pv) != PROMPT_VERSION:
+            diffs.append(f"提示词版本：{prev_pv} → {PROMPT_VERSION}")
 
     # 其余会影响产出的字段：只比较旧 progress 里确实存在的键
     for key, label in (
@@ -253,7 +384,7 @@ def _config_drift(existing: dict, req) -> list[str]:
         if key not in existing:
             continue
         prev, cur = existing.get(key), getattr(req, key, None)
-        if _cfg_brief(prev) != _cfg_brief(cur):
+        if _fingerprint(prev) != _fingerprint(cur):
             diffs.append(f"{label}：{_cfg_brief(prev)} → {_cfg_brief(cur)}")
     return diffs
 
@@ -265,11 +396,18 @@ def _load_or_init_progress(req, run_id, progress_path):
     失败（文件被占用 / 杀软扫描 / 崩溃半截文件）直接重建并覆盖用户的进度，
     表现为"重开像什么都没保存"。现在读不了就明确报错并停下，交由用户处理。
     """
-    from utils.progress_io import ProgressUnreadable, is_completed, try_read_progress
-    try:
-        existing = try_read_progress(progress_path)
-    except ProgressUnreadable as e:
-        raise RuntimeError(str(e)) from e
+    from utils.progress_io import (
+        ProgressUnreadable, is_completed, migrate_progress_file,
+    )
+    existing = None
+    if progress_path.exists():
+        # 只读一次盘：migrate_progress_file 内部已 json.loads，不再先 try_read_progress
+        # 预检一遍数十 MB 文件（#14 消除事件循环里的重复解析）。文件损坏按
+        # ProgressUnreadable 上抛，不静默重建。
+        try:
+            existing, _migrations = migrate_progress_file(progress_path)
+        except ProgressUnreadable as e:
+            raise RuntimeError(str(e)) from e
     if existing is not None:
         # 旧判据是 current_phase != 'phase4'，但 phase4 在 finalize 之前就写入，
         # 渲染失败时会被误判为「已完成、不可续跑」。现在只认显式 completed。
@@ -281,8 +419,9 @@ def _load_or_init_progress(req, run_id, progress_path):
             existing['completed'] = False
             drifts = _config_drift(existing, req)
             if drifts:
-                # 记进 progress 供界面展示；不阻断（用户可能是有意换的）
-                existing.setdefault('config_drift', drifts)
+                # 记进 progress 供界面展示；不阻断（用户可能是有意换的）。
+                # 直接覆盖本次漂移：迁移回填的空列表会挡住 setdefault，旧漂移不应残留。
+                existing["config_drift"] = drifts
                 logger.warning(f"[run_pipeline] 续跑配置与上次不一致：{drifts}")
             logger.info(f"[run_pipeline] 恢复进度 phase={existing['current_phase']}")
             return existing
@@ -304,30 +443,31 @@ async def wait_split_confirm(req, progress, progress_path, run_id):
     if not (getattr(req, "review_split", False) or det.get("needs_review")):
         return
 
-    def _push_preview():
-        chapters = [
-            {k: c.get(k) for k in ("id", "filename", "title", "is_empty", "is_virtual")}
-            for c in progress.get('chapters', [])
-        ]
-        # 先 clear 再推送：闸门必须先「上膛」再让用户看到弹窗，否则用户在
-        # SSE→HTTP 往返的几毫秒内点确认，动作会被紧随的 clear() 抹掉，流水线永久卡死。
-        state.split_confirm.clear()
-        state.split_redo.clear()
-        sse_emit("split_ready", {"chapters": chapters, "detection": det}, run_id)
-
+    # ADR-005：必须先 clear 闸门标志，再将 current_phase 落盘到闸门阶段并推送事件，
+    # 同时避免在重拆（R11）期间每轮循环重复 clear 抹掉刚到达的确认。
+    state.split_confirm.clear()
+    state.split_redo.clear()
     progress['current_phase'] = 'phase0_confirm'
     async with state.progress_lock:
-        atomic_write_json(progress_path, progress)
+        save_progress_dict(progress_path, progress)
+    sse_emit("split_ready", {
+        "chapters": [
+            {k: c.get(k) for k in ("id", "filename", "title", "is_empty", "is_virtual")}
+            for c in progress.get('chapters', [])
+        ],
+        "detection": det,
+    }, run_id)
     logger.info(f"[phase0] 拆书预览等待确认 run_id={run_id}（{det.get('reason') or det.get('mode')}）")
 
     while True:
-        _push_preview()
-        while not state.split_confirm.is_set() and not state.split_redo.is_set():
-            if state.stop_requested: raise asyncio.CancelledError()
-            await asyncio.sleep(0.5)
+        await state.wait_gate(
+            state.split_confirm, alternative=state.split_redo,
+            gate=state.GATE_SPLIT, progress=progress, progress_path=progress_path,
+            tick=0.5, release_events=(state.split_redo,))
         if state.split_confirm.is_set():
             break
-        # 用户要求按自定义标记重新拆分：原地重拆后重新预览（不退出本门）
+        # 用户要求按自定义标记重新拆分：先清 redo 标志再重拆，不碰 split_confirm（防 R11）
+        state.split_redo.clear()
         markers = list(state.split_redo_markers or [])
         req.chapter_markers = markers
         try:
@@ -346,7 +486,7 @@ async def wait_split_confirm(req, progress, progress_path, run_id):
 
     progress['current_phase'] = 'phase1'
     async with state.progress_lock:
-        atomic_write_json(progress_path, progress)
+        save_progress_dict(progress_path, progress)
 
 async def wait_fix_review(req, progress, progress_path, run_id):
     """fix_gaps 闭环：仅 diagnose_json 已配置且重构模式为 fix_gaps 时，
@@ -357,22 +497,23 @@ async def wait_fix_review(req, progress, progress_path, run_id):
     if progress.get('refactor_mode') != 'fix_gaps':
         return
     gaps = _collect_diagnosed_gaps(req.diagnose_json)
+    # ADR-005：先 clear 闸门标志，再落盘 phase1_fixreview 与推送事件。
+    state.fix_review_confirm.clear()
     progress['current_phase'] = 'phase1_fixreview'
     async with state.progress_lock:
-        atomic_write_json(progress_path, progress)
-    # 同 wait_split_confirm：先 clear 再推送，否则确认会被紧随的 clear() 抹掉。
-    state.fix_review_confirm.clear()
+        save_progress_dict(progress_path, progress)
     sse_emit("fix_ready", {"gaps": gaps, "count": len(gaps)}, run_id)
     logger.info(f"[fix_review] 断层勾选等待确认（{len(gaps)} 项）run_id={run_id}")
-    while not state.fix_review_confirm.is_set():
-        if state.stop_requested: raise asyncio.CancelledError()
-        await asyncio.sleep(1.0)
-    # 用户勾选的断层清单由控制端点写入 progress.json，这里并回内存（否则会被本循环的写盘覆盖）
-    await state.absorb_gate_result(progress, progress_path, ['fix_list'])
+    # 用户勾选的断层清单由控制端点写入 progress.json，由 wait_gate 统一并回内存
+    # （含停止路径，否则会被本循环随后的写盘覆盖）
+    await state.wait_gate(
+        state.fix_review_confirm, gate=state.GATE_FIX,
+        progress=progress, progress_path=progress_path, tick=1.0,
+        absorb_keys=('fix_list',))
     logger.info(f"[fix_review] 已吸收用户勾选 fix_list={progress.get('fix_list')}")
     progress['current_phase'] = 'phase2'
     async with state.progress_lock:
-        atomic_write_json(progress_path, progress)
+        save_progress_dict(progress_path, progress)
 
 def _collect_diagnosed_gaps(diag_path: str) -> list:
     """读取 diagnose_json 目录下诊断批次文件的 gaps，汇总为前端可选清单。"""
@@ -407,14 +548,21 @@ async def check_pause(run_id):
         sse_emit("resumed", {}, run_id)
 
 def init_progress(req, run_id):
+    # #7：启动期校验注册表条目齐全；缺失即 fail-fast，不静默退回内联旧文本。
+    load_registry()
     novel_name = req.novel_name or (
         Path(req.input_path).parent.name if req.input_mode == "single_file" else Path(req.input_path).name
     ) or "重构终稿"
     return {
-        "schema_version": VERSION, "prompt_version": PROMPT_VERSION, "run_id": run_id,
+        "schema_version": VERSION, "prompt_version": PROMPT_VERSION,
+        # #7：各阶段实际使用版本随 run 落盘，续跑时按阶段比对漂移。
+        "prompt_versions": stage_versions(), "run_id": run_id,
         "input_mode": req.input_mode,
         "input_format": req.input_format, "input_path": req.input_path, "output_path": req.output_path,
-        "api_config": {"api_url": req.api_url, "model": req.model, "context_window": req.context_window},
+        # §4-6：api_url 可能带内嵌口令（https://user:pw@host），落盘前遮掉，
+        # 否则会随 progress.json / 诊断包 / 任务历史外发。比较侧见 _config_drift。
+        "api_config": {"api_url": _mask_text(req.api_url), "model": req.model,
+                       "context_window": req.context_window},
         "novel_name": novel_name, "rich_text": req.rich_text,
         # 优化方案增量：重构档位与门开关（缺省 full_rewrite，旧 run 无字段即按此恢复）
         "refactor_mode": getattr(req, "refactor_mode", "full_rewrite"),
@@ -423,7 +571,8 @@ def init_progress(req, run_id):
         "name_map": getattr(req, "name_map", {}),
         "fix_list": getattr(req, "fix_list", []),
         "diagnose_json": getattr(req, "diagnose_json", None),
-        "models": getattr(req, "models", {}),
+        # P0-1：progress.json 不落盘明文 api_key/token；密钥仅留存于本次运行内存。
+        "models": redact(getattr(req, "models", {})),
         "max_concurrency": getattr(req, "max_concurrency", 1),
         "auto_rewrite_count": 0,
         "auto_rewritten_batches": [],
@@ -460,7 +609,10 @@ async def log_error(progress_path: Path, error, progress: dict | None = None):
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "kind": getattr(error, "kind", "unknown"),
         "code": str(getattr(error, "code", "unknown")),
-        "message": str(error)[:500],
+        # 异常正文常带请求上下文（"… api_key=sk-live-…"），而这条 entry 会整份写进
+        # progress.json 并随诊断包外发 ⇒ 在源头就遮，别只靠各读侧兜底。
+        # 先脱敏后截断：截断点落在凭据中间时，剩下的碎片短于模式门槛反而躲过脱敏。
+        "message": redact(str(error))[:500],
     }
     if progress is not None:
         progress.setdefault("error_logs", []).append(entry)
@@ -471,7 +623,7 @@ async def log_error(progress_path: Path, error, progress: dict | None = None):
             disk = read_progress(progress_path)
             disk.setdefault("error_logs", []).append(entry)
             disk["error_logs"] = disk["error_logs"][-100:]
-            atomic_write_json(progress_path, disk)
+            save_progress_dict(progress_path, disk)
     except Exception as e:
         # 不能静默：写盘失败时 run_pipeline 的 finally 会用内存副本覆盖 progress.json，
         # 届时错误原因会彻底丢失，界面只显示「失败」却无因。
