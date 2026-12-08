@@ -562,7 +562,7 @@ async def phase1_diagnose(req, progress, progress_path, run_id):
                 continue
             chapter_ids = batch['chapter_ids']
             if state.stop_requested: raise asyncio.CancelledError()
-            await _wait_pause()
+            await state.wait_pause()
 
             batch_content = "\n\n".join(
                 (output_path / progress['chapters'][_find_idx(progress['chapters'], cid)]['split_file']).read_text(encoding='utf-8')
@@ -836,8 +836,3 @@ def _parse_diag_json(result: str, batch_id: int) -> dict | None:
     obj["gaps"] = normalized
     return obj
 
-async def _wait_pause():
-    """等待用户恢复。心跳由 pipeline_runner._heartbeat_loop 统一负责。"""
-    while not state.pause_event.is_set():
-        if state.stop_requested: raise asyncio.CancelledError()
-        await asyncio.sleep(1.0)

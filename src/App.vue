@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, reactive, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
 import { waitForPort } from './api/backend';
 import { connectSSE, disconnectSSE, type SSEHandlers } from './api/sse';
-import SettingsModal from './components/SettingsModal.vue';
+const SettingsModal = defineAsyncComponent(() => import('./components/SettingsModal.vue'));
 import GateModal from './components/GateModal.vue';
-import HistoryModal from './components/HistoryModal.vue';
-import VersionsModal from './components/VersionsModal.vue';
+const HistoryModal = defineAsyncComponent(() => import('./components/HistoryModal.vue'));
+const VersionsModal = defineAsyncComponent(() => import('./components/VersionsModal.vue'));
 import RunStats from './components/RunStats.vue';
-import QualityModal from './components/QualityModal.vue';
-import ChapterReviewWorkbench from './components/ChapterReviewWorkbench.vue';
+const QualityModal = defineAsyncComponent(() => import('./components/QualityModal.vue'));
+const ChapterReviewWorkbench = defineAsyncComponent(
+  () => import('./components/ChapterReviewWorkbench.vue'),
+);
 import { isReviewWorkbenchPhase } from './api/chapters';
 import {
   applyThemeToRoot,

@@ -47,9 +47,9 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>，。；]+")
 MAX_ERROR_ENTRY_CHARS = 500
 
 
-def _mask_path(value):
+def _mask_path(value: str | None) -> str | None:
     """把绝对路径里的主目录/用户名段替换为 ~，保留结构可读性。"""
-    if not isinstance(value, str) or not value:
+    if not value:
         return value
     out = value.replace(_HOME_PREFIX, "~")
     return _USER_SEGMENT_RE.sub(lambda m: (m.group(1) or m.group(2)) + "~", out)
@@ -64,10 +64,10 @@ def _strip_url(url: str) -> str:
         return url
 
 
-def _sanitize_error_entry(entry):
+def _sanitize_error_entry(entry: object) -> object:
     """错误日志条目：字符串截断 + 路径掩码 + URL 只留 host。"""
     if isinstance(entry, str):
-        text = _URL_RE.sub(lambda m: _strip_url(m.group(0)), _mask_path(entry))
+        text = _URL_RE.sub(lambda m: _strip_url(m.group(0)), _mask_path(entry) or "")
         return text[:MAX_ERROR_ENTRY_CHARS]
     if isinstance(entry, dict):
         return {k: _sanitize_error_entry(v) for k, v in entry.items()}

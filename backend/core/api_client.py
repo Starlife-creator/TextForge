@@ -197,6 +197,10 @@ async def call_with_retry(client, api_url, payload, sse_emit_fn, run_id, max_ret
     - RateLimitError（429）：按 Retry-After / 退避重试
     - 网络错误：指数退避重试
 
+    注意：max_retries 只约束限流/空响应/网络错误；业务契约错误
+    （RetryableBusinessError）恒只重试 1 次（见下方分支），不受
+    max_retries 影响——参数名容易误读，特此注明（R2 未编号项）。
+
     on_retry(payload, exc) -> None：业务契约错误重试前的钩子，用来**改写 payload**
     把「上一次错在哪」喂回模型。没有它时重试是完全相同的请求，模型无从纠正，
     只能靠采样随机性碰运气（实测同一批一次过、一次不过，整批耗时白扔）。
@@ -305,9 +309,19 @@ async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
                     observe_overflow(api_url, req_payload.get("model", ""), ov[1])
                     raise ContextOverflowError(ov[0], ov[1], _body)
                 raise FatalAPIError("api_error", resp.status_code, _body[:500])
+            # R2 未编号项：流式累积长度上限——异常服务端无限推流时
+            # 内存无界增长。软上限取 max_tokens 的 8 倍字符（中文
+            # 约 1 token/字、英文约 4 字/token，均留足余量），
+            # 超限按 FatalAPIError 中止而不是继续吃内存。
+            _cap_chars = int(payload.get("max_tokens") or 8192) * 8
             async for line in resp.aiter_lines():
                 chunk = _process_sse_line(line, full_text, usage)
                 if chunk:
+                    _stream["chars"] = _stream.get("chars", 0) + len(chunk)
+                    if _stream["chars"] > _cap_chars:
+                        raise FatalAPIError(
+                            "stream_too_long", 0,
+                            f"流式输出超过软上限 {_cap_chars} 字符，已中止")
                     _stream["buf"] += chunk
                     if len(_stream["buf"]) >= STREAM_THROTTLE:
                         _flush_stream_chunk()

@@ -123,6 +123,19 @@ def reset_gate_state() -> None:
     _gate_waiting = None
 
 
+async def wait_pause() -> None:
+    """等待用户恢复（暂停门）：暂停期间轮询，停止请求以
+    CancelledError 退出。心跳由 pipeline_runner._heartbeat_loop
+    统一负责，此处只轮询。
+
+    R2 §3.2：refactor 与 splitter 原各有一份重复实现，统一至此。
+    """
+    while not pause_event.is_set():
+        if stop_requested:
+            raise asyncio.CancelledError()
+        await asyncio.sleep(1.0)
+
+
 async def wait_gate(event: asyncio.Event, *, gate: str, progress: Optional[dict],
                     progress_path=None, tick: float = 1.0,
                     timeout: Optional[float] = None,

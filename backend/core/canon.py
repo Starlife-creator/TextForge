@@ -140,12 +140,14 @@ def _archive_overflow(output_path: Path, canon: dict) -> None:
     canon["foreshadows"] = [f for f in canon["foreshadows"] if f not in overflow]
     try:
         apath = _canon_dir(output_path) / CANON_ARCHIVE_JSON
-        archive = {"foreshadows": []}
+        archive: dict = {"foreshadows": []}
         if apath.exists():
             try:
-                archive = json.loads(apath.read_text(encoding="utf-8"))
+                loaded = json.loads(apath.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    archive = loaded
             except (OSError, json.JSONDecodeError):
-                archive = {"foreshadows": []}
+                pass
         seen = {f.get("id") for f in archive.get("foreshadows") or []}
         archive.setdefault("foreshadows", []).extend(
             f for f in overflow if f.get("id") not in seen)
@@ -584,7 +586,7 @@ def _advance_foreshadow(canon: dict, item: dict, chapter_id: str) -> bool:
 
 async def extract_canon_updates(req: object, chapter_texts: dict, canon: dict, *,
                                 run_id: str | None = None,
-                                emit: object = None):
+                                emit: object = None) -> tuple[dict | None, dict | None]:
     """调用 LLM 抽取本批章节的档案变化，返回 (extract, usage)；不抛。
 
     抽取失败时 extract 为 None。usage 必须回传供调用方记账——原先
@@ -680,7 +682,7 @@ def _chapter_num(raw: object) -> int | None:
 
 def _foreshadow_line(f: dict, current_chapter: int | None = None) -> str:
     state = {"resolved": "已回收", "partial": "部分回收"}.get(
-        f.get("status"), "未回收")
+        f.get("status") or "", "未回收")
     planted = f.get("planted_chapter") or "—"
     resolved = f.get("resolved_chapter") or "—"
     age = ""
