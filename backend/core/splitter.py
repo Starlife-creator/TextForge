@@ -376,23 +376,35 @@ async def phase0_split(req, progress, progress_path, run_id):
     input_path = Path(req.input_path)
     chapters = []
     detection = {"mode": "multi_file", "detected": 0}
+    materialized = False
     if req.input_mode == "single_file":
         full_text = unicodedata.normalize('NFC', _read_file(input_path, req.input_format))
         chapters, detection = await _split_single_file(req, full_text, run_id)
+        del full_text  # 章节切片已生成，尽早释放整本全文副本（审计 H1）
     else:
         files = sorted(
             [f for f in input_path.iterdir() if f.is_file() and f.suffix[1:].lower() in ("txt", "md", "docx")],
             key=lambda f: natural_sort_key(f.name),
         )
         detection = {"mode": "multi_file", "detected": len(files)}
+        # 逐文件读入→落盘→释放，避免全书文本同时驻留内存（审计 H1）
+        _clear_split_dir(split_dir)
         for i, f in enumerate(files):
             text = _read_file(f, f.suffix[1:].lower())
-            chapters.append({"id": str(i + 1), "filename": f.name, "text": unicodedata.normalize('NFC', text)})
+            ch = {"id": str(i + 1), "filename": f.name,
+                  "text": unicodedata.normalize('NFC', text)}
+            del text
+            _materialize_one_chapter(ch, split_dir)
+            chapters.append(ch)
+        materialized = True
     # 记录识别方式与章数：恢复查询/界面据此提示「是否按预期拆分」
     progress['chapter_detection'] = detection
     progress['total_chapters'] = len(chapters)
 
-    chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
+    if materialized:
+        chapters, virtual_map = _finalize_materialized_chapters(chapters, split_dir, req)
+    else:
+        chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:
         raise RuntimeError("所有章节均为空章，请检查原始文档编码或内容")
 
@@ -405,6 +417,34 @@ async def phase0_split(req, progress, progress_path, run_id):
     sse_emit("phase_done", {"phase": "phase0", "total_chapters": len(chapters)}, run_id)
 
 
+def _clear_split_dir(split_dir: Path) -> None:
+    if split_dir.exists():
+        for old in split_dir.glob("*.txt"):
+            old.unlink()
+
+
+def _materialize_one_chapter(ch, split_dir: Path) -> None:
+    """单章落盘：写 split/<id>.txt、算 hash/空章标记，随即释放内存中的全文。
+
+    多文件模式逐个文件调用本函数，峰值内存只保留当前文件全文，而不是
+    全书所有章节文本同时驻留（审计 H1）。
+    """
+    atomic_write_text(split_dir / f"{ch['id']}.txt", ch['text'])
+    ch['is_empty'] = len(ch['text'].strip()) < EMPTY_CHAPTER_MIN_CHARS
+    ch['hash'] = _sha256(ch['text'])
+    ch['split_file'] = f"02_workspace/split/{ch['id']}.txt"
+    ch.pop('text', None)
+
+
+def _finalize_materialized_chapters(chapters, split_dir: Path, req):
+    """全部章节已落盘后的收尾：虚拟化超长章 + 空章检查（返回 [] 表示全空）。"""
+    chars = window_char_capacity(req.context_window)
+    chapters, virtual_map = _split_virtual_chapters(chapters, split_dir, chars)
+    if not [c for c in chapters if not c['is_empty']]:
+        return [], virtual_map
+    return chapters, virtual_map
+
+
 def _materialize_chapters(chapters, split_dir: Path, req):
     """把内存里的 [(chapters)] 落到 split/*.txt、算 hash、虚拟化超长章。
 
@@ -412,20 +452,10 @@ def _materialize_chapters(chapters, split_dir: Path, req):
     避免两处实现漂移（例如漏算 hash 或忘记空章检查）。
     空章检查放在调用方（推进 current_phase 之前），失败时不留 phase 标记。
     """
-    if split_dir.exists():
-        for old in split_dir.glob("*.txt"):
-            old.unlink()
+    _clear_split_dir(split_dir)
     for ch in chapters:
-        atomic_write_text(split_dir / f"{ch['id']}.txt", ch['text'])
-        ch['is_empty'] = len(ch['text'].strip()) < EMPTY_CHAPTER_MIN_CHARS
-        ch['hash'] = _sha256(ch['text'])
-        ch['split_file'] = f"02_workspace/split/{ch['id']}.txt"
-        ch.pop('text', None)
-    chars = window_char_capacity(req.context_window)
-    chapters, virtual_map = _split_virtual_chapters(chapters, split_dir, chars)
-    if not [c for c in chapters if not c['is_empty']]:
-        return [], virtual_map
-    return chapters, virtual_map
+        _materialize_one_chapter(ch, split_dir)
+    return _finalize_materialized_chapters(chapters, split_dir, req)
 
 
 async def resplit_single_file(req, progress, progress_path, run_id):
@@ -443,6 +473,7 @@ async def resplit_single_file(req, progress, progress_path, run_id):
     split_dir.mkdir(parents=True, exist_ok=True)
     full_text = unicodedata.normalize('NFC', _read_file(Path(req.input_path), req.input_format))
     chapters, detection = await _split_single_file(req, full_text, run_id)
+    del full_text
     chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:
         raise RuntimeError("重新拆分后所有章节均为空章，请检查自定义标记是否正确")
