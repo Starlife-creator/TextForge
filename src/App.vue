@@ -220,6 +220,9 @@ const reviewSplit = ref(false);
 const aiSplit = ref(true);
 const compareOutput = ref(false);
 const chapterSnapshots = ref(false);
+// #20/P0-1：EPUB 导出（后端 finalize/export_epub 已实现，此前前端无开关、
+// 用户根本开启不了）。默认关，勾选后随 StartRequest.export_epub 下发。
+const exportEpub = ref(false);
 const diagnoseJson = ref('');
 const showSplit = ref(false);
 const splitChapters = ref<any[]>([]);
@@ -1244,6 +1247,7 @@ function buildStartBody() {
     ),
     compare_output: compareOutput.value,
     chapter_snapshots: chapterSnapshots.value,
+    export_epub: exportEpub.value,
     diagnose_json: diagnoseJson.value || null,
     proxy: proxy.value || null,
     ssl_verify: sslVerify.value,
@@ -2019,11 +2023,19 @@ const canStart = computed(
         </div>
 
         <details class="adv">
-          <summary>优化项：左右对照 / 章快照 / 诊断 JSON</summary>
+          <summary>优化项：左右对照 / 章快照 / EPUB 导出 / 诊断 JSON</summary>
           <div class="row">
             <label class="rich"
               ><input v-model="compareOutput" type="checkbox" />
               左右对照（重构后按章生成原文|重构后表格）</label
+            >
+          </div>
+          <div class="row">
+            <label
+              class="rich"
+              title="收尾时在成品目录额外产出一本带导航目录的 .epub，适合自出版与阅读器导入"
+              ><input v-model="exportEpub" type="checkbox" /> EPUB 导出（成品目录额外产出
+              .epub）</label
             >
           </div>
           <div class="row">
