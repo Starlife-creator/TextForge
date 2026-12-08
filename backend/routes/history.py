@@ -23,6 +23,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 
 from routes import state
 from utils.appdir import ensure_data_dir
+from utils.errors import raise_internal_error
 from utils.atomic import atomic_write_json
 from utils.progress_io import is_completed
 from utils.redact import redact
@@ -189,7 +190,8 @@ async def history_forget(payload: dict = Body(...)):
     try:
         await asyncio.to_thread(_forget_locked, _norm(output_path))
     except Exception as e:
-        raise HTTPException(500, f"写入失败：{e}")
+        # 审计 M7：500 不回传内部异常文本，统一走脱敏出口（详情入日志）
+        raise raise_internal_error(e, "写入失败，详情请查看后端日志", "history_forget")
     return {"status": "forgotten"}
 
 
@@ -199,7 +201,7 @@ async def history_clear():
     try:
         await asyncio.to_thread(_clear_locked)
     except Exception as e:
-        raise HTTPException(500, f"清空失败：{e}")
+        raise raise_internal_error(e, "清空失败，详情请查看后端日志", "history_clear")
     return {"status": "cleared"}
 
 

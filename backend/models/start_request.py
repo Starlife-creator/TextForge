@@ -1,11 +1,13 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Literal, Optional, List, Dict, Union
 
 class Temperatures(BaseModel):
-    diagnose: float = 0.3
-    blueprint: float = 0.5
-    refactor: float = 0.8
-    stitch: float = 0.6
+    # 审计 M6：温度必须有界，误填（如 99）应在入口 422 而不是靠下游
+    # API 的含糊报错暴露。合法采样温度区间按主流端点取 [0, 2]。
+    diagnose: float = Field(default=0.3, ge=0.0, le=2.0)
+    blueprint: float = Field(default=0.5, ge=0.0, le=2.0)
+    refactor: float = Field(default=0.8, ge=0.0, le=2.0)
+    stitch: float = Field(default=0.6, ge=0.0, le=2.0)
 
 class StartRequest(BaseModel):
     input_mode: Literal["single_file", "multi_file"]
@@ -16,8 +18,11 @@ class StartRequest(BaseModel):
     api_key: str = ""
     model: str
     context_window: int = Field(ge=8000, le=10_000_000)
-    author_style: str = "出版级文学重构，文笔凝练，注重画面感"
-    novel_name: Optional[str] = None
+    # 审计 M6：author_style 全文进每阶段 prompt，无上限会放大每轮 token
+    # 消耗；novel_name 只作标题/文件名片段。两者都在入口封顶。
+    author_style: str = Field(
+        default="出版级文学重构，文笔凝练，注重画面感", max_length=2000)
+    novel_name: Optional[str] = Field(default=None, max_length=200)
     rich_text: bool = False
     ssl_verify: bool = True
     proxy: Optional[str] = None
@@ -44,7 +49,7 @@ class StartRequest(BaseModel):
     # P0.2 可选的禁改清单（仅非 full_rewrite 注入）
     forbidden_canon: List[str] = Field(default_factory=list, max_length=5000)
     # P1.3 reskin 人名/设定映射表 {旧名: 新名}
-    name_map: Dict[str, str] = Field(default_factory=dict)
+    name_map: Dict[str, str] = Field(default_factory=dict, max_length=1000)
     # P1.5 fix_gaps 时勾选的断层清单（诊断输出的断层 id/描述）
     fix_list: List[str] = Field(default_factory=list, max_length=5000)
     # P1.4 诊断输出路径（可选，与 batch_XX.txt 并存）
@@ -66,4 +71,24 @@ class StartRequest(BaseModel):
     ai_split: bool = True
     chapter_markers: List[str] = Field(default_factory=list, max_length=10000)
     # P4.1 分阶段模型：值可为模型名 str，或 dict{model, api_url?, api_key?}（A2 多服务商）
-    models: Dict[str, Union[str, Dict[str, str]]] = Field(default_factory=dict)
+    # 审计 M6：条数封顶 + 键名/取值结构校验，误填在入口 422。
+    models: Dict[str, Union[str, Dict[str, str]]] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("models")
+    @classmethod
+    def _check_models(cls, v: Dict) -> Dict:
+        allowed_inner = {"model", "api_url", "api_key"}
+        for key, val in v.items():
+            if not isinstance(key, str) or not key or len(key) > 64:
+                raise ValueError(f"models 键名不合法：{key!r}（应为阶段名，≤64 字符）")
+            if isinstance(val, str):
+                if len(val) > 512:
+                    raise ValueError(f"models[{key}] 模型名过长")
+            elif isinstance(val, dict):
+                bad = set(val) - allowed_inner
+                if bad:
+                    raise ValueError(f"models[{key}] 含未知字段：{sorted(bad)}")
+                for ik, iv in val.items():
+                    if not isinstance(iv, str) or len(iv) > 4096:
+                        raise ValueError(f"models[{key}].{ik} 取值不合法")
+        return v

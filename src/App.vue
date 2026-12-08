@@ -345,7 +345,9 @@ function persist() {
         tBlueprint: tBlueprint.value,
         tRefactor: tRefactor.value,
         tStitch: tStitch.value,
-        proxy: proxy.value,
+        // 刻意不持久化 proxy（审计 M5）：代理串常带账号密码
+        // （http://user:pass@host），明文写进 localStorage 与 apiKey
+        // 同属「凭据不落盘」约定，处理口径与下方 apiKey 一致。
         richText: richText.value,
         priceInput: priceInput.value,
         priceOutput: priceOutput.value,
@@ -404,7 +406,7 @@ function restore() {
     if (typeof p.aiSplit === 'boolean') aiSplit.value = p.aiSplit;
     if (typeof p.novelName === 'string') novelName.value = p.novelName;
     if (typeof p.sslVerify === 'boolean') sslVerify.value = p.sslVerify;
-    if (typeof p.proxy === 'string') proxy.value = p.proxy;
+    // 不恢复 proxy：见 persist() 处的说明（凭据不落盘，审计 M5）
     if (typeof p.richText === 'boolean') richText.value = p.richText;
     // 单价：只接受非负数字；损坏/负值一律回落到 0（= 本地不计费），不让它污染折算
     if (typeof p.priceInput === 'number' && p.priceInput >= 0) priceInput.value = p.priceInput;
