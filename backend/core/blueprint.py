@@ -345,7 +345,8 @@ def read_gap_digest(
     for f in sorted(d.glob("diagnose_*.json"), key=lambda p: (_batch_no(p), p.name)):
         try:
             obj = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as e:
+            logger.debug(f"[blueprint] 诊断文件跳过 {f.name}: {e}")  # 审计 L1
             continue
         if not isinstance(obj, dict):
             continue

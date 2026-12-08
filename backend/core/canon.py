@@ -194,7 +194,7 @@ _EXTRACT_PROMPT = """你是小说设定档案员。根据下面给出的本批�
 """
 
 
-def _clean_str(v, limit: int) -> str:
+def _clean_str(v: object, limit: int) -> str:
     return str(v or "").strip()[:limit]
 
 
@@ -224,7 +224,7 @@ def parse_canon_extract(text: str) -> dict | None:
             name = _clean_str(item.get("name"), 40)
             if not name:
                 continue
-            entry = {"name": name}
+            entry: dict = {"name": name}
             if with_status:
                 entry["aliases"] = [_clean_str(a, 40) for a in (item.get("aliases") or [])[:5]
                                     if _clean_str(a, 40)]
@@ -296,8 +296,9 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
     return stats
 
 
-async def extract_canon_updates(req, chapter_texts: dict, canon: dict, *,
-                                run_id=None, emit=None) -> dict | None:
+async def extract_canon_updates(req: object, chapter_texts: dict, canon: dict, *,
+                                run_id: str | None = None,
+                                emit: object = None) -> dict | None:
     """调用 LLM 抽取本批章节的档案变化；任何失败返回 None（不抛）。
 
     chapter_texts 为 {chapter_id: text}；正文按总预算截断后进提示词。
@@ -347,7 +348,7 @@ def _person_line(p: dict) -> str:
     return f"- **{p['name']}**{alias_part}：身份={identity}；状态={status}；出场章={chapters}"
 
 
-def _chapter_num(raw) -> int | None:
+def _chapter_num(raw: object) -> int | None:
     m = re.match(r"\s*(\d+)", str(raw or ""))
     return int(m.group(1)) if m else None
 
@@ -401,7 +402,7 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     f_hit = [f for f in foreshadows if _hit(f["description"])]
     f_rest = [f for f in foreshadows if f not in f_hit]
 
-    def _f_order(f: dict):
+    def _f_order(f: dict) -> tuple:
         resolved_rank = 1 if f.get("status") == "resolved" else 0
         planted = _chapter_num(f.get("planted_chapter"))
         return (resolved_rank, planted if planted is not None else 1 << 30)

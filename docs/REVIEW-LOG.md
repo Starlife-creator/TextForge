@@ -172,6 +172,26 @@ B4.1 ✅ 0bde150 | Rust 侧 `create_dir_all` 失败 ⇒ **不注入** `TEXTFORGE
 > **批 7 收口（2026-11-18）**：完成全站「现代东方书卷与铅字工坊」视觉升级与宣纸/墨砚双主题无缝贯通，同时修复 `App.vue` 漏导入 `HistoryModal`/`VersionsModal` 的隐性问题；前端四道门禁（`vue-tsc`、`eslint`、`prettier`、`vitest` 48 项 0.25s）全绿，后端零 `.py` 改动（`mypy` 53 文件全绿，本机受限沙箱下除 2 处系统 `_wmi`/`_ssl` DLL 限制外的 `pytest` 313 项 3.97s 全绿，合计实跑 361 项）。
 > 验证范围（批 7）：全量已跑（361 项 / 耗时 4.22s）
 
+## 2.9 批 8：2026-12-08 外部审计全面修复（分支 fix/audit-full-remediation）
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| H1 输入门禁+逐文件物化 | 单文件 100MB/总量 200MB 上限（可配），phase0 多文件逐个读→写→释放 | `tests/test_input_size_gate.py` | 改小上限后构造超限输入应被拒 |
+| H2 运行时哈希锁 | requirements.txt 全量哈希重生（368 条） | 全新 venv 实测安装+全量测试 | 锁文件与 .in 不一致时 CI 安装失败 |
+| H3 canon 并发+DB 对账 | 波次末单点合并 canon；progress 哈希对账 + db_sync_warning 上报 | `tests/test_wave_canon_and_db_reconcile.py` | 并发批内再现 load/save canon 即视为回归 |
+| M1/M2 探测口径+脱敏 | proxy/ssl_verify 透传、URL 校验、日志/回显 URL 剥凭据 | `tests/test_system_probe_hardening.py` | 带凭据 URL 出现在日志即回归 |
+| M5/M6/M7 字段边界 | 温度/长度/条数上限 + history 报错口径 + 前端不再落盘 proxy | `tests/test_config_hardening.py`（M6） | 超限字段被接受即回归 |
+| P0-1 EPUB 前端开关 | 优化项新增 EPUB 勾选并透传 export_epub | vue-tsc/vitest 全绿 | body 缺 export_epub 即回归 |
+| P1-1 canon 自动抽取 | 每波一次抽取：新人物/状态/新伏笔/回收，注入排序带陈旧度 | `tests/test_canon_extract.py` | 抽取失败必须返回 None 不崩流水线 |
+| P1-3 成本账本 | 按批 token 记账 + /api/status cost_ledger + 前端账本表 | `tests/test_cost_ledger_and_statement.py` | 分项之和须与总量对平 |
+| P1-4 AI 参与声明 | finalize 生成声明 txt + EPUB 首章 | 同上 | 声明缺失即回归 |
+| P2-1 去 AI 味润色 | polish_level off/light/standard + 校验回滚 | `tests/test_polish.py` | 校验不过必须整章回滚 |
+| M4/L4 工具链 | dev 依赖升级+哈希锁、CI dev 扫描转阻断、mypy 严格段扩 3 模块、engines.node | 三门实测（新工具链） | B904 存量 30 处仍豁免，独立治理 |
+| L1 静默异常补日志 | 点名 3 处 + 同类 3 处补 debug/warning | pytest 全绿 | — |
+| L2/L3/L5 | run_id 校验统一、版本复制拒符号链接、文档漂移 3 处 | `tests/test_versions_symlink_and_run_id.py` | — |
+
+> **批 8 收口（2026-12-08）**：后端 pytest 360 passed/1 skipped（基线 329）、ruff 全过、mypy 0 errors、regression/event-stream/e2e（147 项）全过；前端 vitest 48、vue-tsc 0、生产构建成功。**未落地**：① 巨型文件拆分（App.vue 3827 行、refactor.py 1231 行）——机械大重构需独立批次并配 UI 回归，本轮只完成 _check_run_id 去重；② ruff B904 存量 30 处（raise_internal_error 模式需逐处判定 from 语义）；③ canon 人物关系网/地点物品自动维护（模块自述的后续项，需图结构设计）。
+
 ## 3. 本轮明确不做
 
 - **状态拆分 / 单写者队列**（R6+R7 的正解）：需要改 `progress_lock` 的所有权模型，属架构项，需拍板后单开一轮；本轮只落 B2.3 这种不动模型的半步。**重测条件**：若 `progress.json` 实际尺寸分布中位数 > 30 MB，或 `/api/status` p99 > 200 ms，必须启动。

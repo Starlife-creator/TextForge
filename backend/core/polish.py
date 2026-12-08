@@ -62,9 +62,10 @@ def validate_polish(original: dict, polished: dict, *,
     return issues
 
 
-async def polish_chapter_texts(client, req, ep, chapter_texts: dict, run_id,
+async def polish_chapter_texts(client: object, req: object, ep: dict,
+                               chapter_texts: dict, run_id: str,
                                *, level: str = "standard",
-                               names: tuple | list = ()):
+                               names: tuple | list = ()) -> tuple:
     """对一批章节做去味处理。成功返回 (polished, usage)；
     调用失败或保真校验不过返回 (None, usage_or_None)，调用方保留原文。"""
     from core.api_client import call_with_retry

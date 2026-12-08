@@ -2,6 +2,8 @@ import asyncio, json, logging, os, time
 from pathlib import Path
 from typing import Optional
 
+from fastapi import HTTPException
+
 pipeline_lock = asyncio.Lock()
 pipeline_running = False
 pipeline_task: Optional[asyncio.Task] = None
@@ -20,6 +22,24 @@ qc_confirm = asyncio.Event()               # 质检拦截决策确认（强制�
 qc_confirm.set()
 stop_requested = False
 current_run_id: Optional[str] = None
+
+
+def check_run_id(run_id: str | None, *, only_when_running: bool = False) -> None:
+    """run_id 一致性校验的唯一实现（审计 L3）。
+
+    此前 control.py 与 chapters.py 各有一份且语义不同，差异点就是
+    only_when_running，现抽到此处显式标注：
+    - 控制端点（pause/stop 等）：only_when_running=False——只要带了
+      run_id 且与当前不一致就 409，哪怕流水线已停；
+    - 章节端点：only_when_running=True——流水线未运行时不拦，避免
+      停机后的浏览/审阅被上一轮的 run_id 卡住。
+    """
+    if not run_id:
+        return
+    if only_when_running and not pipeline_running:
+        return
+    if run_id != current_run_id:
+        raise HTTPException(409, "run_id_mismatch")
 current_output_path: Optional[str] = None
 current_req = None  # A1：运行中的 StartRequest（含 api_key，仅内存、不落盘），供单章重生成复用鉴权
 progress_lock = asyncio.Lock()

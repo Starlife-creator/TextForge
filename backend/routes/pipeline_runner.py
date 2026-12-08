@@ -160,8 +160,9 @@ async def run_pipeline(req, run_id: str):
         else:
             try:
                 await asyncio.to_thread(checkpoint_project_db, Path(req.output_path))
-            except Exception:
-                pass
+            except Exception as e:
+                # 审计 L1：WAL checkpoint 失败会影响目录可移植性，不能静默
+                logger.warning(f"[run_pipeline] finally checkpoint_project_db 失败: {e}")
 
 
 def _sync_batch_ready_in_db(

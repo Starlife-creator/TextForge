@@ -48,6 +48,7 @@ def snapshot(output_path: Path, novel_name: str = "", keep: int = DEFAULT_KEEP) 
         dest = root / f"{name}_{i}"
         i += 1
     try:
+        _assert_no_symlinks(final_dir)
         shutil.copytree(final_dir, dest)
     except Exception as e:
         logger.warning(f"[versions] 快照失败 {dest}: {e}")
@@ -101,6 +102,16 @@ def list_versions(output_path: Path) -> list[dict]:
     return out
 
 
+def _assert_no_symlinks(root: Path) -> None:
+    """审计 L5：copytree 默认跟随符号链接，与 chapters/status 两处
+    「显式拒绝符号链接」的口径不一致——版本目录里植入一个指向外部
+    的链接，快照/恢复就会把外部内容拷进成品（或反之）。复制前整树
+    扫描，发现任何符号链接即拒绝。"""
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"版本目录包含符号链接，拒绝复制：{p}")
+
+
 def restore(output_path: Path, version_id: str) -> dict:
     """把指定版本还原回 03_final/。还原前先给当前版本做一次快照（可再回退）。"""
     root = _versions_root(output_path)
@@ -125,6 +136,7 @@ def restore(output_path: Path, version_id: str) -> dict:
     backup_dir = output_path / f"._restore_old_{_ts}"
     replaced = False
     try:
+        _assert_no_symlinks(src)
         shutil.copytree(src, tmp)
         if final_dir.exists():
             shutil.move(str(final_dir), str(backup_dir))

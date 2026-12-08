@@ -45,8 +45,9 @@ _CHAPTER_NUM_RE = re.compile(r"^[0-9]{1,6}$")
 
 
 def _check_run_id(run_id: str | None) -> None:
-    if run_id and state.pipeline_running and run_id != state.current_run_id:
-        raise HTTPException(409, "run_id_mismatch")
+    # 审计 L3：统一走 state.check_run_id；章节端点的差异语义是
+    # only_when_running=True（停机后浏览不被旧 run_id 卡住）。
+    state.check_run_id(run_id, only_when_running=True)
 
 
 def _validate_chapter_num(raw: str) -> int:

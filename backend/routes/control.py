@@ -22,9 +22,9 @@ logger = logging.getLogger("textforge")
 
 router = APIRouter()
 
-def _check_run_id(run_id: str | None):
-    if run_id and run_id != state.current_run_id:
-        raise HTTPException(409, "run_id_mismatch")
+# 审计 L3：run_id 校验统一走 state.check_run_id（控制端点语义：
+# only_when_running=False，默认值即是），本地不再另存一份实现。
+_check_run_id = state.check_run_id
 
 
 async def _save_progress_guarded(progress_path: Path, progress: dict) -> None:

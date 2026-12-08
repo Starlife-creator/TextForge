@@ -22,7 +22,7 @@
 | F3 | 排版 | `npm run format:check`（= `prettier --check .`） | **可用**；同上 |
 | F4 | 类型检查 + 构建 | `npm run build`（= `vue-tsc --noEmit && vite build`） | 仅记录，未在沙箱内跑完 vite build；`vue-tsc --noEmit` 已实测 exit 0 |
 
-### 1.2 后端（`backend/`，Python 3.13，用 `backend\venv`）
+### 1.2 后端（`backend/`，Python 3.12+，CI/发布以 3.13 构建，用 `backend\venv`）
 
 | # | 目的 | 命令 | 本机受限沙箱下的状态 |
 |---|---|---|---|
@@ -30,8 +30,8 @@
 | B2 | 回归脚本 | `cd backend && python regression_test.py` | **可用**（需 B1 同款垫片；脚本形态，不进 pytest 收集） |
 | B3 | SSE 事件流 | `cd backend && python test_event_stream.py` | **可用**（同上） |
 | B4 | 端到端 | `cd backend && python test_e2e_pipeline.py` | **可用**（同上，额外需要 `APPDATA` 隔离，否则 backend.log 写 `%APPDATA%\TextForge\logs` 被拒） |
-| B5 | Lint | `cd backend && ruff check .` | **可用**（venv 内 ruff 0.7.3） |
-| B6 | 类型检查 | `cd backend && mypy --config-file mypy.ini .` | **可用**（venv 内 mypy 1.13.0） |
+| B5 | Lint | `cd backend && ruff check .` | **可用**（venv 内 ruff 0.14.10，2026-12-08 升级） |
+| B6 | 类型检查 | `cd backend && mypy --config-file mypy.ini .` | **可用**（venv 内 mypy 1.19.1，2026-12-08 升级） |
 | B7 | 打包 sidecar | `backend\build_sidecar.bat` | 仅记录，未实跑。`--collect-all` 列表是该 bat 的唯一配置源 |
 
 ### 1.3 CI（`.github/workflows/build-check.yml`，4 个 job）

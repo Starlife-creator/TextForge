@@ -46,7 +46,9 @@ def _looks_like_heading(s: str) -> bool:
         try:
             if pat.match(s):
                 return True
-        except Exception:
+        except Exception as e:
+            # 审计 L1：某条标题正则坏掉会静默永不命中，留 debug 痕迹
+            logger.debug(f"[chapter_ai] 标题正则匹配异常 {pat.pattern!r}: {e}")
             continue
     return False
 

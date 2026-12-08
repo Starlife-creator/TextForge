@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 
-def _tokens(d) -> tuple[int, int]:
+def _tokens(d: object) -> tuple[int, int]:
     if not isinstance(d, dict):
         return 0, 0
     return int(d.get("prompt_tokens", 0) or 0), int(d.get("completion_tokens", 0) or 0)

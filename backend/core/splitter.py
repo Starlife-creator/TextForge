@@ -123,7 +123,8 @@ def _chapter_number(m) -> int | None:
     try:
         from cn2an import cn2an
         return int(cn2an(num, "smart"))
-    except Exception:
+    except Exception as e:
+        logger.debug(f"[split] 章号解析失败 {num!r}: {e}")  # 审计 L1：不静默
         return None
 
 def _at_line_start(text: str, m) -> bool:

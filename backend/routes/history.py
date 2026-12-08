@@ -64,8 +64,8 @@ def _load() -> dict:
         try:
             import shutil
             shutil.copy2(p, p.with_suffix(".json.bak"))
-        except OSError:
-            pass
+        except OSError as bak_e:
+            logger.debug(f"[history] runs.json 备份失败（忽略）: {bak_e}")  # 审计 L1
         logger.warning(f"[history] runs.json 无法解析，已备份为 .bak 后重置：{e}")
     return {"entries": {}}
 
