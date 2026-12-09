@@ -585,7 +585,8 @@ def _audit_chapters_sync(base: Path, query: str | None = None) -> dict[str, Any]
         if findings:
             flagged_chapters += 1
 
-        search_res = (
+        # mypy 2.x：两个分支的字典值类型会并成 Any | object，count 不能再比较/转 int。
+        search_res: dict[str, Any] = (
             _search_keyword_in_chapter(ref_text, title, q_clean)
             if q_clean
             else {"count": 0, "snippets": []}
