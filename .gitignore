@@ -38,6 +38,7 @@ src-tauri/target/
 # 只忽略 sidecar 二进制本体；保留 src-tauri/binaries/.gitkeep
 #（写成忽略整个目录会让子目录里的 `!/binaries/.gitkeep` 反悔规则失效）
 src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
 
 # 便携包组装暂存目录
 .portable-stage/
@@ -51,3 +52,22 @@ backend/*.spec
 /TextForge/
 /TextForge_*_portable_x64.zip
 /SHA256SUMS.txt
+
+# 密钥/环境（R2：此前 .env 与私钥无规则，存在误提交风险）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# R3 P5-11：无扩展名私钥与证书/凭据文件（*.key 兜不住）
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+*.keystore
+credentials*.json
+
+# 工具缓存
+.ruff_cache/
+.mypy_cache/
+.coverage

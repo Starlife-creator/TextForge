@@ -15,6 +15,13 @@ from core.prompt_registry import PROMPT_VERSION, stage_versions, load_registry
 
 logger = logging.getLogger("textforge")
 
+
+def _sse_message(value: object, limit: int = 500) -> str:
+    """SSE 出口消息统一脱敏（R3 P3-08）：先脱敏后截断，与 log_error
+    落盘口径同序。异常原文可能携带 api_key、绝对路径、上游响应
+    片段，HTTP 500 与日志侧都已堵，SSE 通道此前直发原文。"""
+    return redact(str(value))[:limit]
+
 # 说明：phase0..phase4 均为幂等/可恢复。每个 phase 开头判断 current_phase 跳过已完成部分，
 # 批次级恢复见各 phase 内对 batch status 的判断。
 
@@ -90,11 +97,11 @@ async def run_pipeline(req, run_id: str):
     
     except FatalAPIError as e:
         logger.error(f"[run_pipeline] FatalAPIError kind={e.kind} code={e.code} msg={e.message[:200]}")
-        sse_emit("error", {"kind": e.kind, "code": str(e.code), "message": e.message}, run_id)
+        sse_emit("error", {"kind": e.kind, "code": str(e.code), "message": _sse_message(e.message)}, run_id)
         await log_error(progress_path, e, progress)
     except EmptyContentError as e:
         logger.error(f"[run_pipeline] EmptyContentError msg={str(e)[:200]}")
-        sse_emit("error", {"kind": "empty_content", "code": "empty", "message": str(e)}, run_id)
+        sse_emit("error", {"kind": "empty_content", "code": "empty", "message": _sse_message(e)}, run_id)
         await log_error(progress_path, e, progress)
     except RateLimitError as e:
         logger.error(f"[run_pipeline] 429 限流重试用尽 retry_after={e.retry_after}")
@@ -104,28 +111,28 @@ async def run_pipeline(req, run_id: str):
     except RetryableBusinessError as e:
         # v8.8 修正：重试后用尽的业务格式错误，保留进度以便下次恢复
         logger.error(f"[run_pipeline] RetryableBusinessError 重试用尽 msg={str(e)[:300]}")
-        sse_emit("error", {"kind": "business", "code": "retry_exhausted", "message": str(e)[:500]}, run_id)
+        sse_emit("error", {"kind": "business", "code": "retry_exhausted", "message": _sse_message(e)}, run_id)
         await log_error(progress_path, e, progress)
     except state.GateReadError as e:
         # 闸门回读失败：进度仍停在闸门处、用户选择仍写在 progress.json 里，
         # 重新开始会原样恢复该弹窗。所以必须说清「可恢复」，而不是抛一句文件系统错误。
         logger.error(f"[run_pipeline] 闸门回读失败 run_id={run_id}: {e}")
         sse_emit("error", {"kind": "gate_read_failed", "code": "progress_unreadable",
-                           "message": str(e)}, run_id)
+                           "message": _sse_message(e)}, run_id)
         await log_error(progress_path, e, progress)
     except state.GateTimeoutError as e:
         # #2 闸门超时：事件丢失/前端未弹窗导致的永久挂起由超时兜底，安全暂停并留痕。
         logger.warning(f"[run_pipeline] 闸门超时暂停 run_id={run_id}: {e}")
         sse_emit("gate_timeout", {"gate": progress.get("gate_timeout_gate") if progress else None,
                                   "waiting_seconds": progress.get("gate_wait_seconds") if progress else None,
-                                  "message": str(e)}, run_id)
+                                  "message": _sse_message(e)}, run_id)
         await log_error(progress_path, e, progress)
     except asyncio.CancelledError:
         logger.info(f"[run_pipeline] 已停止 run_id={run_id}")
         sse_emit("stopped", {"incomplete": True}, run_id)
     except Exception as e:
         logger.exception(f"[run_pipeline] 未捕获异常 run_id={run_id}")
-        sse_emit("error", {"kind": "unknown", "code": "exception", "message": str(e)[:500]}, run_id)
+        sse_emit("error", {"kind": "unknown", "code": "exception", "message": _sse_message(e)}, run_id)
         await log_error(progress_path, e, progress)
     finally:
         hb.cancel()
@@ -142,8 +149,13 @@ async def run_pipeline(req, run_id: str):
             state.current_req = None
         else:
             logger.info(f"[run_pipeline] run_id={run_id} 已被更新的 run 接管，跳过全局状态清理")
-        # progress.json 始终要写：它属于本轮自己的输出目录
-        if progress is not None:
+        # progress.json 写盘加 run 守卫（R3 P3-01）：已被新 run 接管
+        # （current_run_id 是别人的）时绝不整份写——旧 progress 盖回
+        # 同一文件会覆盖新 run 刚写的进度。未被接管时照常落盘。
+        if progress is not None and state.current_run_id not in (run_id, None):
+            logger.info(
+                f"[run_pipeline] run_id={run_id} 已被新 run 接管，跳过 finally 落盘")
+        elif progress is not None:
             try:
                 progress["pipeline_running"] = False
                 progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -160,8 +172,9 @@ async def run_pipeline(req, run_id: str):
         else:
             try:
                 await asyncio.to_thread(checkpoint_project_db, Path(req.output_path))
-            except Exception:
-                pass
+            except Exception as e:
+                # 审计 L1：WAL checkpoint 失败会影响目录可移植性，不能静默
+                logger.warning(f"[run_pipeline] finally checkpoint_project_db 失败: {e}")
 
 
 def _sync_batch_ready_in_db(
@@ -252,18 +265,28 @@ async def _heartbeat_loop(progress_path: Path, progress_ref: list | None = None,
     last_sig: str | None = None
 
     def _history_signature(progress: dict) -> str:
-        """计算历史关键字段的签名，仅这些字段变化才触发落盘。"""
-        # 用 _meta_from_progress 中的字段，排除 last_error（可能波动）和时间戳
+        """计算历史关键字段的签名，仅这些字段变化才触发落盘。
+
+        R3 P3-13：旧实现取 progress 顶层的 batches_done /
+        batches_total / finished 三键——init_progress 与迁移默认值
+        里根本没有这三个键（真实数据在 batches 列表与 completed
+        里），三者恒为 None，phase3 长阶段内批次再怎么推进签名
+        都不变，runs.json 的进度停留在阶段初值。现按
+        _meta_from_progress 的真实口径现算。
+        """
+        batches = progress.get("batches") or []
+        regen_count = progress.get("regen_count") or {}
         key_fields = (
             progress.get("current_phase"),
-            progress.get("batches_done"),
-            progress.get("batches_total"),
-            progress.get("finished"),
+            sum(1 for b in batches if b.get("status") == "phase3_done"),
+            len(batches),
+            bool(progress.get("completed")),
             progress.get("finished_at"),
             progress.get("chapter_detection"),
+            sum(int(v or 0) for v in regen_count.values()),
             tuple(sorted(progress.get("config_drift", []))),
         )
-        return hashlib.md5(json.dumps(key_fields, ensure_ascii=False).encode()).hexdigest()
+        return hashlib.md5(json.dumps(key_fields, ensure_ascii=False, default=str).encode()).hexdigest()
 
     while True:
         await asyncio.sleep(interval)
@@ -482,7 +505,7 @@ async def wait_split_confirm(req, progress, progress_path, run_id):
             # 重拆失败不终止整轮：报错后继续停在本门，让用户改标记再试
             logger.warning(f"[phase0] 重新拆分失败: {str(e)[:200]}")
             sse_emit("error", {"kind": "warning", "code": "split_redo_failed",
-                               "message": str(e)[:300]}, run_id)
+                               "message": _sse_message(e, 300)}, run_id)
 
     progress['current_phase'] = 'phase1'
     async with state.progress_lock:

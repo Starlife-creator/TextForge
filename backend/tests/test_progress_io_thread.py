@@ -28,7 +28,7 @@ def _clear_cache():
 
 def test_save_and_load_round_trip(tmp_path: Path):
     p = tmp_path / "progress.json"
-    data = {"current_phase": "phase3", "chapters": [{"id": "1"}], "usage": {"prompt_tokens": 12}}
+    data = {"current_phase": "phase3-1", "chapters": [{"id": "1"}], "usage": {"prompt_tokens": 12}}
     save_progress_dict(p, data)
     loaded = load_progress_dict(p)
     assert loaded == data

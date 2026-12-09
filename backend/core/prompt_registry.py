@@ -11,6 +11,8 @@ progress 的全局版本比对不受影响。
 
 from __future__ import annotations
 
+from pathlib import Path
+
 #: 受管阶段顺序；新增阶段必须同时补 REGISTRY 条目，load_registry() 会 fail-fast。
 STAGES: tuple[str, ...] = (
     "diagnose",   # phase0 拆分判定 / 断层诊断提示词
@@ -97,3 +99,78 @@ def load_registry() -> dict[str, dict]:
     if missing:
         raise RuntimeError(f"prompt 注册表条目缺失，启动中止: {', '.join(missing)}")
     return REGISTRY
+
+
+# ---------------------------------------------------------------------------
+# R3 P2-19：版本号与提示词文本的哈希绑定。
+#
+# 此前六个阶段版本号全是手写常量：改了任一内联提示词而忘了手工
+# bump，stage_versions() 落盘值不变，_config_drift 就漏报「新旧
+# 提示词混用」——机制在防粗心时依赖同一个人不粗心。现为每阶段
+# 登记其来源模块中长字符串字面量（≥50 字，提示词正文都在此列）
+# 的集合哈希：verify_prompt_hashes() 比对登记值与现算值，测试
+# 门禁调用它——改提示词未更新登记哈希即测试红，提醒同步 bump
+# 版本号并刷新哈希。纯代码改动（不动长字符串）不影响哈希。
+# ---------------------------------------------------------------------------
+
+#: 阶段 → 来源文件（相对仓库根 backend/ 的路径）。refactor 提示词
+#: 正文在 core/refactor_prompts.py（注册表 source 字段未收录，一并纳入）。
+STAGE_SOURCE_FILES: dict[str, tuple[str, ...]] = {
+    "diagnose": ("core/splitter.py", "core/chapter_ai.py"),
+    "blueprint": ("core/pipeline.py", "core/blueprint.py"),
+    "refactor": ("core/refactor.py", "core/refactor_prompts.py"),
+    "stitch": ("core/stitch.py",),
+    "split": ("core/splitter.py", "routes/pipeline_runner.py"),
+    "regen": ("core/refactor.py", "core/refactor_prompts.py"),
+}
+
+#: 阶段 → 登记的提示词文本哈希（由 compute_prompt_text_hashes 生成；
+#: 改提示词后运行该函数刷新此表，并同步 bump 对应阶段版本号）。
+PROMPT_TEXT_HASHES: dict[str, str] = {
+    "diagnose": "1a10c8e0293719e0",
+    "blueprint": "31fff1690f71973a",
+    "refactor": "b65d90c8ce680f95",
+    "stitch": "7d7ae61f901f621f",
+    "split": "66dd9a5fa6ce86f2",
+    "regen": "b65d90c8ce680f95",
+}
+
+
+def _long_string_literals(path: Path) -> list[str]:
+    """提取一个 py 文件里长度 ≥50 的字符串字面量（含 docstring）。"""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and len(node.value) >= 50
+    ]
+
+
+def compute_prompt_text_hashes() -> dict[str, str]:
+    """现算各阶段提示词文本哈希：来源文件长字符串集合排序后 sha1。"""
+    import hashlib
+    from pathlib import Path
+
+    backend_root = Path(__file__).resolve().parent.parent
+    out: dict[str, str] = {}
+    for stage, files in STAGE_SOURCE_FILES.items():
+        literals: list[str] = []
+        for rel in files:
+            literals.extend(_long_string_literals(backend_root / rel))
+        joined = "\n\x00".join(sorted(literals))
+        out[stage] = hashlib.sha1(joined.encode("utf-8")).hexdigest()[:16]
+    return out
+
+
+def verify_prompt_hashes() -> list[str]:
+    """返回哈希与登记值不一致的阶段列表（空 = 全部一致）。"""
+    current = compute_prompt_text_hashes()
+    return [
+        stage
+        for stage in STAGES
+        if PROMPT_TEXT_HASHES.get(stage) != current.get(stage)
+    ]

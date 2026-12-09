@@ -81,14 +81,17 @@ def _chars_to_tokens(n: float) -> int:
     return max(0, int(n))
 
 
-def chapter_token_sizes(req) -> list[int]:
-    """按 phase0 的规则路径估算每章 token（只读文件，不调模型、不做 AI 拆章）。
+def _iter_chapter_bodies(req):
+    """逐章产出正文（生成器）。
 
-    与真跑的差别：真跑在规则置信度低时可能用 AI/自定义标记重新拆章。章的**切分位置**
-    可能不同，但正文总量不变，因此批数误差在一两个批次以内（notes 里已声明）。
+    R3 P2-17(3)：旧实现把多文件输入的全部文本一次性读进内存
+    列表，与 phase0 已修的 H1「逐文件读入→落盘→释放」口径相悖；
+    改为逐文件读、用完即释放，预估接口保持廉价。
+    R3 P2-17(1)：单文件规则分段的采用判据与真跑 _split_single_file
+    对齐为「segs 非空即采用」——旧实现要求 ≥2 段，单章书被按
+    3000 字兜底虚报章数（实测同一本 9000 字单章书估 3 章、真跑 1 章）。
     """
     from core.splitter import (
-        EMPTY_CHAPTER_MIN_CHARS,
         FALLBACK_SEGMENT_CHARS,
         _read_file,
         _segments_from_rule_matches,
@@ -96,19 +99,17 @@ def chapter_token_sizes(req) -> list[int]:
     )
 
     input_path = Path(req.input_path)
-    bodies: list[str] = []
     if req.input_mode == "single_file":
         text = unicodedata.normalize("NFC", _read_file(input_path, req.input_format))
         matches, _mode = detect_chapters(text)
         segs = _segments_from_rule_matches(text, matches)
-        if len(segs) >= 2:
-            bodies = [body for _title, body in segs]
+        if segs:
+            for _title, body in segs:
+                yield body
         else:
             # 兜底：与 phase0 同一个 FALLBACK_SEGMENT_CHARS
-            bodies = [
-                text[i : i + FALLBACK_SEGMENT_CHARS]
-                for i in range(0, len(text), FALLBACK_SEGMENT_CHARS)
-            ]
+            for i in range(0, len(text), FALLBACK_SEGMENT_CHARS):
+                yield text[i : i + FALLBACK_SEGMENT_CHARS]
     else:
         files = sorted(
             [
@@ -118,11 +119,55 @@ def chapter_token_sizes(req) -> list[int]:
             ],
             key=lambda f: natural_sort_key(f.name),
         )
-        bodies = [_read_file(f, f.suffix[1:].lower()) for f in files]
+        for f in files:
+            yield _read_file(f, f.suffix[1:].lower())
+
+
+def chapter_token_sizes(req) -> list[int]:
+    """按 phase0 的规则路径估算每章 token（只读文件，不调模型、不做 AI 拆章）。
+
+    与真跑的差别：真跑在规则置信度低时可能用 AI/自定义标记重新拆章。章的**切分位置**
+    可能不同，但正文总量不变，因此批数误差在一两个批次以内（notes 里已声明）。
+    """
+    from core.splitter import EMPTY_CHAPTER_MIN_CHARS
+
     # 少于 EMPTY_CHAPTER_MIN_CHARS 的段在 phase0 会被标成空章并跳过，这里同判据
     return [
-        estimate_tokens(b) for b in bodies if len(b.strip()) >= EMPTY_CHAPTER_MIN_CHARS
+        estimate_tokens(b)
+        for b in _iter_chapter_bodies(req)
+        if len(b.strip()) >= EMPTY_CHAPTER_MIN_CHARS
     ]
+
+
+def chapter_groups(req) -> list[tuple]:
+    """按真跑 _load_batches 的分组逻辑构造不可拆组（R3 P2-17(2)）。
+
+    返回 [(label, [chapter_id...], group_tokens)]：超长章按 phase0
+    的虚拟化判据（window_char_capacity 派生）切成虚拟段、按
+    original_id 绑成一组，id 形如 "3_0"；普通章自成一组。
+    旧实现每章自成一组，虚拟段多的书批数与「不可拆组超限」风险
+    都估不出来。
+    """
+    from core.budget import window_char_capacity
+    from core.splitter import EMPTY_CHAPTER_MIN_CHARS, _split_by_paragraph
+
+    chars = window_char_capacity(int(req.context_window))
+    trigger = chars * 0.40 * 0.9
+    max_virtual = int(chars * 0.20)
+    groups: list[tuple] = []
+    for idx, body in enumerate(_iter_chapter_bodies(req), start=1):
+        if len(body.strip()) < EMPTY_CHAPTER_MIN_CHARS:
+            continue
+        cid = str(idx)
+        if len(body) >= trigger:
+            segs = _split_by_paragraph(body, max_virtual)
+            if len(segs) > 1:
+                ids = [f"{cid}_{i}" for i in range(len(segs))]
+                groups.append((("virtual", cid), ids,
+                               sum(estimate_tokens(s) for s in segs)))
+                continue
+        groups.append((("normal", cid), [cid], estimate_tokens(body)))
+    return groups
 
 
 def _blueprint_calls(context_window: int, summary_sizes: list[int]) -> tuple[int, int, int]:
@@ -228,9 +273,11 @@ def estimate_run(req) -> dict:
 
 def _estimate_run_uncached(req) -> dict:
     """返回一次运行的规模与 token 预估（下界）。"""
-    sizes = chapter_token_sizes(req)
-    if not sizes:
+    groups = chapter_groups(req)
+    if not groups:
         raise ValueError("没有可处理的章节（全是空章）")
+    # 逻辑章 token 量 = 其所在组总量（虚拟组为各段之和）
+    sizes = [g[2] for g in groups]
 
     cw = int(req.context_window)
     style = getattr(req, "author_style", "") or ""
@@ -244,12 +291,20 @@ def _estimate_run_uncached(req) -> dict:
         cw, author_style=style, reserve_tokens=cont + memo
     )
 
-    batches = pack_groups(
-        [(i + 1, [str(i + 1)], s) for i, s in enumerate(sizes)],
-        body_limit,
-        MAX_CHAPTERS_PER_BATCH,
-    )
-    batch_sizes = [sum(sizes[int(bid) - 1] for bid in batch) for batch in batches]
+    batches = pack_groups(groups, body_limit, MAX_CHAPTERS_PER_BATCH)
+    # pack_groups 不拆组且保持顺序：每批是连续若干整组的并集，
+    # 按 id 数逐组累加即得各批 token 量（虚拟段 id 如 "3_0" 同样适用）
+    batch_sizes = []
+    _gi = 0
+    for batch in batches:
+        total = 0
+        need = len(batch)
+        while need > 0:
+            _label, _ids, _gtotal = groups[_gi]
+            total += _gtotal
+            need -= len(_ids)
+            _gi += 1
+        batch_sizes.append(total)
     body_total = sum(batch_sizes)
 
     # ---- 阶段 1 诊断（串行，每批一次）----

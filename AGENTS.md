@@ -22,7 +22,7 @@
 | F3 | 排版 | `npm run format:check`（= `prettier --check .`） | **可用**；同上 |
 | F4 | 类型检查 + 构建 | `npm run build`（= `vue-tsc --noEmit && vite build`） | 仅记录，未在沙箱内跑完 vite build；`vue-tsc --noEmit` 已实测 exit 0 |
 
-### 1.2 后端（`backend/`，Python 3.13，用 `backend\venv`）
+### 1.2 后端（`backend/`，Python 3.12+，CI/发布以 3.13 构建，用 `backend\venv`）
 
 | # | 目的 | 命令 | 本机受限沙箱下的状态 |
 |---|---|---|---|
@@ -30,8 +30,8 @@
 | B2 | 回归脚本 | `cd backend && python regression_test.py` | **可用**（需 B1 同款垫片；脚本形态，不进 pytest 收集） |
 | B3 | SSE 事件流 | `cd backend && python test_event_stream.py` | **可用**（同上） |
 | B4 | 端到端 | `cd backend && python test_e2e_pipeline.py` | **可用**（同上，额外需要 `APPDATA` 隔离，否则 backend.log 写 `%APPDATA%\TextForge\logs` 被拒） |
-| B5 | Lint | `cd backend && ruff check .` | **可用**（venv 内 ruff 0.7.3） |
-| B6 | 类型检查 | `cd backend && mypy --config-file mypy.ini .` | **可用**（venv 内 mypy 1.13.0） |
+| B5 | Lint | `cd backend && ruff check .` | **可用**（venv 内 ruff 0.14.10，2026-12-08 升级） |
+| B6 | 类型检查 | `cd backend && mypy --config-file mypy.ini .` | **可用**（venv 内 mypy 1.19.1，2026-12-08 升级） |
 | B7 | 打包 sidecar | `backend\build_sidecar.bat` | 仅记录，未实跑。`--collect-all` 列表是该 bat 的唯一配置源 |
 
 ### 1.3 CI（`.github/workflows/build-check.yml`，4 个 job）
@@ -39,7 +39,7 @@
 | job | 跑在哪 | 跑什么 | 与本地命令的对应 |
 |---|---|---|---|
 | `static`「静态检查（前端 + Rust）」 | `windows-latest` | `npm ci` → `npm run test` → `npm run lint` → `npm run format:check` → `npm run build` → 占位 sidecar → `cargo check` → `cargo test` → `npm audit --omit=dev --audit-level high` | F1/F2/F3/F4 + Rust |
-| `backend-check`「后端单测 / 代码质量」 | matrix：`windows-latest` / `ubuntu-latest` / `macos-latest` | `ruff check .` → `mypy --config-file mypy.ini .` → `python -m pytest tests -q` →（仅 Windows）`regression_test.py` + `test_event_stream.py` → `pip-audit -r requirements.txt` → dev 工具链扫描（只记录不阻断） | B5/B6/B1/B2/B3 |
+| `backend-check`「后端单测 / 代码质量」 | matrix：`windows-latest` / `ubuntu-latest` / `macos-latest` | `ruff check .` → `mypy --config-file mypy.ini .` → `python -m pytest tests -q` →（仅 Windows）`regression_test.py` + `test_event_stream.py` → `pip-audit -r requirements.txt` → dev 工具链扫描（阻断，2026-12-08 起；R3 P5-10 修正此处过时口径） | B5/B6/B1/B2/B3 |
 | `e2e`「端到端（mock LLM 真跑 phase0→phase4）」 | `windows-latest` | `python test_e2e_pipeline.py` | B4 |
 | `rust-nonwindows`「Rust 编译（非 Windows）」 | `ubuntu-latest` | `cargo check` + `cargo audit` | 仅 Rust |
 

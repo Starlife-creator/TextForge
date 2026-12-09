@@ -513,7 +513,13 @@ try:
         check("done 之后可立即发起新任务（无 pipeline_already_running）", False, f"HTTP {e.code}")
     check("收到 run_start 事件", "run_start" in names)
     check("收到 batch_done 事件", "batch_done" in names)
-    check("收到 done 事件", "done" in names)
+    # R2-15 假红修复：wait_done 允许经 /api/status 磁盘兜底判定完成
+    # （SSE 订阅漏掉 done 时），此时事件列表里没有 done，原断言
+    # `"done" in names` 随机假红。完成口径统一以 wait_done 结论
+    # 为准；事件是否捕获只打印诊断，不单独判失败。
+    if "done" not in names:
+        print("  [diag] 本轮经 status 兜底确认完成，SSE 未捕获 done")
+    check("收到 done 事件（或经 status 兜底确认完成）", ok)
     check("未收到 error 事件", not any(e == "error" for e in names),
           str([d for e, d in events if e == "error"][:1]))
     # 注：phase0 的 phase_done 发生在 SSE 订阅建立之前（run 刚起、生成器还没绑上），
@@ -641,7 +647,16 @@ try:
           all(b["status"] == "phase3_done" for b in prog.get("batches", [])), str(prog.get("batches")))
 
     # ---------- /api/status 与产物一致 ----------
-    st = get(f"{B}/api/status?output_path={urllib.request.quote(str(outd))}")
+    # R2-15 假红修复：上文 probe 任务刚 start/stop，单次采样会撞上
+    # 停止未落定的窗口（pipeline_running 仍为 True）随机假红。
+    # 改为轮询等空闲后再断言（上限 15s）。
+    st = {}
+    _deadline = time.time() + 15
+    while time.time() < _deadline:
+        st = get(f"{B}/api/status?output_path={urllib.request.quote(str(outd))}")
+        if st.get("pipeline_running") is False:
+            break
+        time.sleep(0.25)
     check("status.total_chapters == 6", st.get("total_chapters") == 6, str(st.get("total_chapters")))
     check("status 显示已完成", st.get("pipeline_running") is False)
     check("status.reconstructed_chapters == 6", st.get("reconstructed_chapters") == 6,

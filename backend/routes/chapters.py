@@ -45,8 +45,9 @@ _CHAPTER_NUM_RE = re.compile(r"^[0-9]{1,6}$")
 
 
 def _check_run_id(run_id: str | None) -> None:
-    if run_id and state.pipeline_running and run_id != state.current_run_id:
-        raise HTTPException(409, "run_id_mismatch")
+    # 审计 L3：统一走 state.check_run_id；章节端点的差异语义是
+    # only_when_running=True（停机后浏览不被旧 run_id 卡住）。
+    state.check_run_id(run_id, only_when_running=True)
 
 
 def _validate_chapter_num(raw: str) -> int:
@@ -103,7 +104,13 @@ def _read_chapter_text_candidates(base: Path, candidates: list[str]) -> str:
     for rel in candidates:
         if not rel:
             continue
-        p = _safe_inside_base(base, rel)
+        try:
+            p = _safe_inside_base(base, rel)
+        except HTTPException:
+            # R3 P3-16(2)：单个候选非法（DB 里存了 .. 或符号链接
+            # 路径）时跳过该候选即可，旧实现异常穿透使整个
+            # diff/audit 请求 400，而非降级到下一候选。
+            continue
         if p.is_file() and not p.is_symlink():
             try:
                 return p.read_text(encoding="utf-8-sig", errors="replace")
@@ -144,7 +151,8 @@ def _list_chapters_sync(base: Path) -> dict[str, Any]:
     }
 
 
-def _get_chapter_diff_sync(base: Path, cnum: int) -> dict[str, Any]:
+def _get_chapter_diff_sync(base: Path, cnum: int,
+                           include_texts: bool = False) -> dict[str, Any]:
     db = get_project_db(base)
     db.ensure_hydrated()
     rec = db.get_chapter_record(cnum)
@@ -170,13 +178,18 @@ def _get_chapter_diff_sync(base: Path, cnum: int) -> dict[str, Any]:
         ],
     )
     diff = compute_chapter_diff(orig_text, ref_text)
+    # R2-06：默认只回 diff_blocks+统计——顶层两份全文与 blocks 内的
+    # 分段文本内容重复，整章传输近两倍冗余。并排/编辑模式需要全文
+    # 时以 include_texts=1 懒加载。
     return {
         "chapter_num": rec["chapter_num"],
         "chapter_id": cid,
         "title": rec["title"],
         "status": rec["status"],
-        "original_text": orig_text,
-        "refactored_text": ref_text,
+        "texts_included": include_texts,
+        "has_refactored": bool(ref_text),
+        "original_text": orig_text if include_texts else "",
+        "refactored_text": ref_text if include_texts else "",
         "diff_blocks": diff["diff_blocks"],
         "stats": diff["stats"],
         "qc_issues": rec["qc_issues"],
@@ -659,12 +672,17 @@ async def audit_chapters(
 async def chapter_diff(
     chapter_num: str,
     output_path: str | None = Query(None),
+    include_texts: bool = Query(False),
 ) -> dict[str, Any]:
-    """读取单章原文与重构稿并计算句子/段落级结构化 Diff。"""
+    """读取单章原文与重构稿并计算句子/段落级结构化 Diff。
+
+    默认不回顶层全文（见 _get_chapter_diff_sync 的 R2-06 说明）。
+    """
     cnum = _validate_chapter_num(chapter_num)
     base = await asyncio.to_thread(_resolve_output_dir, output_path)
     try:
-        return await asyncio.to_thread(_get_chapter_diff_sync, base, cnum)
+        return await asyncio.to_thread(_get_chapter_diff_sync, base, cnum,
+                                       include_texts)
     except KeyError as e:
         raise HTTPException(404, str(e)) from e
     except ProgressUnreadable as e:
@@ -689,6 +707,9 @@ async def review_chapter(
 
     has_edit = "edited_text" in payload and payload["edited_text"] is not None
     edited_text = str(payload["edited_text"]) if has_edit else None
+    # R3 P3-17：edited_text 整串进内存并做全量 diff，封顶 20M 字符
+    if edited_text is not None and len(edited_text) > 20_000_000:
+        raise HTTPException(422, "edited_text 过长（上限 2000 万字符）")
 
     raw_status = payload.get("review_status")
     if raw_status is None:

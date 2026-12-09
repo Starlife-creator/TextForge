@@ -15,7 +15,7 @@ def _out(tmp_path: Path) -> Path:
 
 def test_load_missing_file_returns_empty_skeleton(tmp_path):
     loaded = canon.load_canon(_out(tmp_path))
-    assert loaded == {"version": 1, "persons": [], "foreshadows": []}
+    assert loaded == {"version": 1, "persons": [], "foreshadows": [], "assets": []}
 
 
 def test_save_and_load_roundtrip(tmp_path):
@@ -106,7 +106,8 @@ def test_context_truncates_to_budget():
         canon.upsert_person(c, name=f"人物{i}号", chapter=str(i))
     text = canon.build_canon_context(c, budget_chars=120)
     assert len(text) <= 120 + len("【人物档案（仅用于保持称谓与状态一致，不要复述进正文）】")
-    assert "人物0号" in text
+    # R2-01：常驻人物按最近出场排序，预算内先注入最近出场者（原登记顺序断言已 superseded）
+    assert "人物19号" in text
 
 
 # ---------- Markdown 渲染 ----------
@@ -119,3 +120,86 @@ def test_markdown_sections_and_entry_lines():
     assert "## 人物表" in md and "## 伏笔表" in md
     assert "苏晚" in md and "晚晚" in md
     assert "玉佩" in md and "未回收" in md
+
+
+# ---------- R2-01：注入预算分块 / 排序 / 已回收不注入 ----------
+
+def _big_canon(n_persons=35, n_open=20, n_resolved=5):
+    c = canon.empty_canon()
+    for i in range(1, n_persons + 1):
+        canon.upsert_person(
+            c, name=f"人物{i:02d}", identity="某门派弟子，负责门内账目与往来文书核对",
+            status="在门中任职，行动如常，偶有外出办事", chapter=str(i))
+    for i in range(1, n_open + 1):
+        canon.upsert_foreshadow(c, description=f"伏笔{i:02d}：某件旧物的来历尚未揭晓",
+                                planted_chapter=str(i))
+    for i in range(1, n_resolved + 1):
+        canon.upsert_foreshadow(c, description=f"旧伏笔{i:02d}：早年悬案已有答案",
+                                planted_chapter="1", resolved_chapter="3")
+    return c
+
+
+def test_context_foreshadows_not_starved_by_persons():
+    c = _big_canon()
+    text = canon.build_canon_context(c, current_chapter=30)
+    injected_open = [f for f in c["foreshadows"]
+                     if f["status"] != "resolved" and f["description"] in text]
+    # 修复前实测 0/25（R2-01）；修复后未回收伏笔应有可观注入
+    assert len(injected_open) >= 5
+    assert len(text) <= canon.CANON_BUDGET_CHARS
+
+
+def test_context_resolved_foreshadows_not_injected_by_default():
+    c = _big_canon()
+    text = canon.build_canon_context(c, current_chapter=30)
+    for f in c["foreshadows"]:
+        if f["status"] == "resolved":
+            assert f["description"] not in text
+
+
+def test_context_exited_persons_demoted():
+    c = canon.empty_canon()
+    canon.upsert_person(c, name="早死者", status="已死亡", chapter="1")
+    canon.upsert_person(c, name="活跃者", status="在京城活动", chapter="9")
+    text = canon.build_canon_context(c)
+    assert text.index("活跃者") < text.index("早死者")
+
+
+def test_context_persons_sorted_by_recency():
+    c = canon.empty_canon()
+    canon.upsert_person(c, name="旧人物", chapter="1")
+    canon.upsert_person(c, name="新人物", chapter="30")
+    text = canon.build_canon_context(c)
+    assert text.index("新人物") < text.index("旧人物")
+
+
+# ---------- R2-11：chapters 瘦身 / 归档 / ID 计数器 ----------
+
+def test_appearances_tracked_without_unbounded_chapters():
+    c = canon.empty_canon()
+    p = canon.upsert_person(c, name="主角", chapter="1")
+    for i in range(2, 31):
+        canon.apply_batch(c, str(i), "主角再次登场")
+    assert p["appearances"] == 30
+    assert p["first_chapter"] == "1" and p["last_chapter"] == "30"
+    assert len(p["chapters"]) <= 3
+    line = canon._person_line(p)
+    assert "共30次" in line and len(line) < 80
+
+
+def test_resolved_overflow_archived_on_save(tmp_path):
+    c = canon.empty_canon()
+    for i in range(1, 16):
+        canon.upsert_foreshadow(c, description=f"已回收伏笔{i}", planted_chapter="1",
+                                resolved_chapter=str(i))
+    canon.save_canon(tmp_path, c)
+    active = [f for f in c["foreshadows"] if f["status"] == "resolved"]
+    assert len(active) == canon.ARCHIVE_RESOLVED_KEEP
+    import json
+    archive = json.loads((tmp_path / "02_workspace" / "canon" / "canon_archive.json")
+                         .read_text(encoding="utf-8"))
+    assert len(archive["foreshadows"]) == 5
+    # 编号继续递增不与归档条目碰撞
+    canon.upsert_foreshadow(c, description="全新伏笔", planted_chapter="20")
+    ids = [f["id"] for f in c["foreshadows"]]
+    assert len(ids) == len(set(ids))

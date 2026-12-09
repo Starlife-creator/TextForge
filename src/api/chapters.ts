@@ -126,6 +126,9 @@ export interface ChapterDiffResponse {
   chapter_id: string;
   title: string;
   status: string;
+  /** R2-06：默认响应不含全文（两字段为空串），texts_included 标记之 */
+  texts_included: boolean;
+  has_refactored: boolean;
   original_text: string;
   refactored_text: string;
   diff_blocks: DiffBlock[];
@@ -189,8 +192,12 @@ export async function fetchChapterDiff(
   port: number,
   chapterNum: number,
   outputPath?: string,
+  includeTexts = false,
 ): Promise<ChapterDiffResponse> {
-  const q = outputPath ? `?${new URLSearchParams({ output_path: outputPath }).toString()}` : '';
+  const params = new URLSearchParams();
+  if (outputPath) params.set('output_path', outputPath);
+  if (includeTexts) params.set('include_texts', 'true');
+  const q = params.toString() ? `?${params.toString()}` : '';
   const res = await apiFetch(`http://127.0.0.1:${port}/api/chapters/${chapterNum}/diff${q}`);
   return parseJsonOrThrow<ChapterDiffResponse>(res);
 }

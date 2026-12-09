@@ -99,7 +99,11 @@ EMPTY_CHAPTER_MIN_CHARS = 50    # 少于这么多字算空章，不入批
 
 def _read_txt_auto_encoding(path: Path) -> str:
     raw = path.read_bytes()
-    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+    # R3 P2-03：用 gb18030 替代 gbk——GBK 是 GB18030 的子集，
+    # GB18030 专有字（四字节生僻字）能被 GBK「成功」解成另一个
+    # 合法汉字而不抛错，静默改字永远到不了 chardet 兜底；
+    # gb18030 向下兼容 GBK 字节流，原 GBK 文件不受影响。
+    for enc in ('utf-8-sig', 'utf-8', 'gb18030'):
         try: return raw.decode(enc)
         except UnicodeDecodeError: continue
     detected = chardet.detect(raw[:102400])
@@ -123,7 +127,8 @@ def _chapter_number(m) -> int | None:
     try:
         from cn2an import cn2an
         return int(cn2an(num, "smart"))
-    except Exception:
+    except Exception as e:
+        logger.debug(f"[split] 章号解析失败 {num!r}: {e}")  # 审计 L1：不静默
         return None
 
 def _at_line_start(text: str, m) -> bool:
@@ -144,12 +149,22 @@ def _heading_key(m) -> str:
     return re.sub(rf'{_SP}+', '', m.group(0)).strip()
 
 def _dedupe_by_text(matches) -> list:
-    out, seen = [], set()
+    out: list = []
+    seen = set()
     for m in matches:
         k = _heading_key(m)
-        if k not in seen:
-            seen.add(k)
-            out.append(m)
+        if k in seen:
+            # R3 P2-06：序号重置豁免——分卷书第二卷的「第一章」与
+            # 第一卷同名、中间隔着卷标题，是合法新章而非正文里的
+            # 重复提及；旧实现在 loose 模式下把它折叠掉，无换行
+            # 排版的分卷书会少切一章。相邻同名（无其他标题间隔）
+            # 仍按重复提及折叠。
+            is_reset = (_chapter_number(m) == 1 and out
+                        and _heading_key(out[-1]) != k)
+            if not is_reset:
+                continue
+        seen.add(k)
+        out.append(m)
     return out
 
 def _clean_heading(raw: str) -> str:
@@ -211,8 +226,23 @@ def detect_chapters(text: str) -> tuple[list, str]:
     return (en, en_mode) if len(en) > len(best) else (best, best_mode)
 
 def _read_docx(path: Path) -> str:
+    # R3 P2-04：按 body 元素顺序遍历段落与表格——旧实现只读
+    # doc.paragraphs，docx 里的全部表格内容（设定集/人物表/年表
+    # 的核心信息载体）被静默丢弃。表格按行拼成「单元格 | 单元格」
+    # 文本行并入正文，保持与段落的原始交错顺序。
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     doc = Document(str(path))
-    return "\n\n".join(p.text if p.text.strip() else "" for p in doc.paragraphs)
+    parts: list[str] = []
+    for child in doc.element.body.iterchildren():
+        if child.tag == qn("w:p"):
+            parts.append(Paragraph(child, doc).text)
+        elif child.tag == qn("w:tbl"):
+            for row in Table(child, doc).rows:
+                parts.append(" | ".join(cell.text for cell in row.cells))
+    return "\n\n".join(parts)
 
 def _normalize_newlines(text: str) -> str:
     """统一换行为 LF：Windows 源文件常为 CRLF，若保留 \r 会导致后续
@@ -225,8 +255,43 @@ def _read_file(path: Path, fmt: str) -> str:
 def _sha256(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode('utf-8')).hexdigest()
 
+def _split_long_paragraph(p: str, max_chars: int) -> list[str]:
+    """把单个超长段落继续切小（R3 P2-02）：先按单换行分行，再按
+    句末标点分句，最后按字数硬切——保证每块 ≤ max_chars。"""
+    if len(p) <= max_chars:
+        return [p]
+    chunks: list[str] = []
+    current = ""
+    for line in p.split("\n"):
+        units = [line] if len(line) <= max_chars else re.split(
+            r"(?<=[。！？；…])", line)
+        for unit in units:
+            while len(unit) > max_chars:  # 无标点超长句：硬切
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.append(unit[:max_chars])
+                unit = unit[max_chars:]
+            if not unit:
+                continue
+            joined = (current + "\n" + unit) if current else unit
+            if len(joined) > max_chars and current:
+                chunks.append(current)
+                current = unit
+            else:
+                current = joined
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def _split_by_paragraph(text: str, max_chars: int) -> list[str]:
-    paras = text.split("\n\n")
+    paras: list[str] = []
+    for p in text.split("\n\n"):
+        # R3 P2-02：旧实现只按空行切段，无空行的超长单段原样放行，
+        # 虚拟化对单换行/无换行排版的书完全失效，超长章直通到
+        # 上下文超限整轮终止。超长段先做段内二次切分。
+        paras.extend(_split_long_paragraph(p, max_chars))
     result = []
     current = ""
     for p in paras:
@@ -281,7 +346,16 @@ def _segments_from_rule_matches(text: str, matches) -> list:
     for i, m in enumerate(matches):
         end = starts[i + 1] if i + 1 < len(matches) else len(text)
         _nl = text.find("\n", m.start())
-        title = text[m.start(): _nl if _nl != -1 else len(text)].strip()
+        line_end = _nl if _nl != -1 else len(text)
+        # R3 P2-05：命中点在行中（句末标点后跟标题的排版）时，旧实现
+        # 把该行剩余全部文字当标题，正文进了章节名/文件名。标题只取
+        # 命中片段 + 其后第一个空白前的短串（小标题），其余视为正文。
+        title = m.group(0).strip()
+        extra = text[m.end():line_end].strip()
+        if extra:
+            token = re.split(r"\s+", extra)[0]
+            if token and len(token) <= 20:
+                title = f"{title} {token}"
         segs.append((title, text[starts[i]:end]))
     return segs
 
@@ -298,7 +372,8 @@ def _chapters_from_segments(segs) -> list:
     return chapters
 
 
-async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
+async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict, dict]:
+    split_usage: dict = {}
     """单文件拆章：规则打底 → 低置信时 AI 兜底 → 人工标记优先 → 最后才兜底切段。
 
     返回 (chapters, detection)。detection 记录识别方式/置信度，供界面提示与恢复查询。
@@ -325,7 +400,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
         cands = extract_candidate_lines(full_text)
         logger.info(f"[phase0] 规则置信度低（{conf['reason']}），候选行 {len(cands)} 条，尝试 AI 拆章")
         sse_emit("split_ai_start", {"reason": conf["reason"], "candidates": len(cands)}, run_id)
-        starts = await llm_detect_starts(req, cands, run_id=run_id, emit=sse_emit)
+        starts, split_usage = await llm_detect_starts(req, cands, run_id=run_id, emit=sse_emit)
         if starts and len(starts) >= 2:
             candidate = split_by_line_anchors(full_text, starts)
             if len(candidate) >= 2:
@@ -346,7 +421,7 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
                      # 非高置信一律建议人工确认（配合 review_split / 前端提示）
                      "needs_review": conf.get("level") != "high"}
         logger.info(f"[phase0] 识别到 {len(chapters)} 章（方式={method}，置信={conf.get('level')}）")
-        return chapters, detection
+        return chapters, detection, split_usage
 
     # 全都失败：明确上报后按兜底段长切分（绝不静默丢结构）
     parts = max(1, (len(full_text) + FALLBACK_SEGMENT_CHARS - 1) // FALLBACK_SEGMENT_CHARS)
@@ -356,11 +431,15 @@ async def _split_single_file(req, full_text: str, run_id) -> tuple[list, dict]:
     logger.warning(f"[phase0] {msg}")
     sse_emit("error", {"kind": "warning", "code": "chapter_detect_fallback",
                        "message": msg, "detected": 0, "fallback_parts": parts}, run_id)
-    chapters = [{"id": str(i + 1), "filename": f"段{i+1:03d}.txt",
-                 "text": full_text[i:i + FALLBACK_SEGMENT_CHARS]}
-                for i in range(0, len(full_text), FALLBACK_SEGMENT_CHARS)]
+    # R3 P2-01：id/文件名用枚举序号、切片用字符偏移——旧实现把
+    # range 步进值（0/3000/6000…）当序号，段号跳成 1/3001/6001。
+    chapters = [{"id": str(n + 1), "filename": f"段{n+1:03d}.txt",
+                 "text": full_text[off:off + FALLBACK_SEGMENT_CHARS]}
+                for n, off in enumerate(
+                    range(0, len(full_text), FALLBACK_SEGMENT_CHARS))]
     return chapters, {"mode": "fallback", "detected": 0, "confidence": "low",
-                      "reason": "未识别到章节标题", "needs_review": True, "fallback_parts": parts}
+                      "reason": "未识别到章节标题", "needs_review": True,
+                      "fallback_parts": parts}, split_usage
 
 
 async def phase0_split(req, progress, progress_path, run_id):
@@ -374,25 +453,38 @@ async def phase0_split(req, progress, progress_path, run_id):
         return
 
     input_path = Path(req.input_path)
-    chapters = []
+    chapters: list = []
     detection = {"mode": "multi_file", "detected": 0}
+    materialized = False
     if req.input_mode == "single_file":
         full_text = unicodedata.normalize('NFC', _read_file(input_path, req.input_format))
-        chapters, detection = await _split_single_file(req, full_text, run_id)
+        chapters, detection, split_usage = await _split_single_file(req, full_text, run_id)
+        _accum_usage(progress, split_usage, stage="split_ai")
+        del full_text  # 章节切片已生成，尽早释放整本全文副本（审计 H1）
     else:
         files = sorted(
             [f for f in input_path.iterdir() if f.is_file() and f.suffix[1:].lower() in ("txt", "md", "docx")],
             key=lambda f: natural_sort_key(f.name),
         )
         detection = {"mode": "multi_file", "detected": len(files)}
+        # 逐文件读入→落盘→释放，避免全书文本同时驻留内存（审计 H1）
+        _clear_split_dir(split_dir)
         for i, f in enumerate(files):
             text = _read_file(f, f.suffix[1:].lower())
-            chapters.append({"id": str(i + 1), "filename": f.name, "text": unicodedata.normalize('NFC', text)})
+            ch = {"id": str(i + 1), "filename": f.name,
+                  "text": unicodedata.normalize('NFC', text)}
+            del text
+            _materialize_one_chapter(ch, split_dir)
+            chapters.append(ch)
+        materialized = True
     # 记录识别方式与章数：恢复查询/界面据此提示「是否按预期拆分」
     progress['chapter_detection'] = detection
     progress['total_chapters'] = len(chapters)
 
-    chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
+    if materialized:
+        chapters, virtual_map = _finalize_materialized_chapters(chapters, split_dir, req)
+    else:
+        chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:
         raise RuntimeError("所有章节均为空章，请检查原始文档编码或内容")
 
@@ -405,6 +497,34 @@ async def phase0_split(req, progress, progress_path, run_id):
     sse_emit("phase_done", {"phase": "phase0", "total_chapters": len(chapters)}, run_id)
 
 
+def _clear_split_dir(split_dir: Path) -> None:
+    if split_dir.exists():
+        for old in split_dir.glob("*.txt"):
+            old.unlink()
+
+
+def _materialize_one_chapter(ch, split_dir: Path) -> None:
+    """单章落盘：写 split/<id>.txt、算 hash/空章标记，随即释放内存中的全文。
+
+    多文件模式逐个文件调用本函数，峰值内存只保留当前文件全文，而不是
+    全书所有章节文本同时驻留（审计 H1）。
+    """
+    atomic_write_text(split_dir / f"{ch['id']}.txt", ch['text'])
+    ch['is_empty'] = len(ch['text'].strip()) < EMPTY_CHAPTER_MIN_CHARS
+    ch['hash'] = _sha256(ch['text'])
+    ch['split_file'] = f"02_workspace/split/{ch['id']}.txt"
+    ch.pop('text', None)
+
+
+def _finalize_materialized_chapters(chapters, split_dir: Path, req):
+    """全部章节已落盘后的收尾：虚拟化超长章 + 空章检查（返回 [] 表示全空）。"""
+    chars = window_char_capacity(req.context_window)
+    chapters, virtual_map = _split_virtual_chapters(chapters, split_dir, chars)
+    if not [c for c in chapters if not c['is_empty']]:
+        return [], virtual_map
+    return chapters, virtual_map
+
+
 def _materialize_chapters(chapters, split_dir: Path, req):
     """把内存里的 [(chapters)] 落到 split/*.txt、算 hash、虚拟化超长章。
 
@@ -412,20 +532,10 @@ def _materialize_chapters(chapters, split_dir: Path, req):
     避免两处实现漂移（例如漏算 hash 或忘记空章检查）。
     空章检查放在调用方（推进 current_phase 之前），失败时不留 phase 标记。
     """
-    if split_dir.exists():
-        for old in split_dir.glob("*.txt"):
-            old.unlink()
+    _clear_split_dir(split_dir)
     for ch in chapters:
-        atomic_write_text(split_dir / f"{ch['id']}.txt", ch['text'])
-        ch['is_empty'] = len(ch['text'].strip()) < EMPTY_CHAPTER_MIN_CHARS
-        ch['hash'] = _sha256(ch['text'])
-        ch['split_file'] = f"02_workspace/split/{ch['id']}.txt"
-        ch.pop('text', None)
-    chars = window_char_capacity(req.context_window)
-    chapters, virtual_map = _split_virtual_chapters(chapters, split_dir, chars)
-    if not [c for c in chapters if not c['is_empty']]:
-        return [], virtual_map
-    return chapters, virtual_map
+        _materialize_one_chapter(ch, split_dir)
+    return _finalize_materialized_chapters(chapters, split_dir, req)
 
 
 async def resplit_single_file(req, progress, progress_path, run_id):
@@ -442,7 +552,9 @@ async def resplit_single_file(req, progress, progress_path, run_id):
     split_dir = output_path / "02_workspace" / "split"
     split_dir.mkdir(parents=True, exist_ok=True)
     full_text = unicodedata.normalize('NFC', _read_file(Path(req.input_path), req.input_format))
-    chapters, detection = await _split_single_file(req, full_text, run_id)
+    chapters, detection, _split_usage = await _split_single_file(req, full_text, run_id)
+    _accum_usage(progress, _split_usage, stage="split_ai")
+    del full_text
     chapters, virtual_map = _materialize_chapters(chapters, split_dir, req)
     if not chapters:
         raise RuntimeError("重新拆分后所有章节均为空章，请检查自定义标记是否正确")
@@ -526,7 +638,7 @@ async def phase1_diagnose(req, progress, progress_path, run_id):
                 continue
             chapter_ids = batch['chapter_ids']
             if state.stop_requested: raise asyncio.CancelledError()
-            await _wait_pause()
+            await state.wait_pause()
 
             batch_content = "\n\n".join(
                 (output_path / progress['chapters'][_find_idx(progress['chapters'], cid)]['split_file']).read_text(encoding='utf-8')
@@ -576,8 +688,8 @@ async def phase1_diagnose(req, progress, progress_path, run_id):
             
             prev_context = _build_overlap(progress['chapters'], chapter_ids, output_path, overlap_limit)
             
-            # v8.8 修正：累计 usage
-            _accum_usage(progress, usage)
+            # v8.8 修正：累计 usage（R2-04：阶段归属 diagnose）
+            _accum_usage(progress, usage, stage="diagnose")
             batch['status'] = 'phase1_done'
             if batch['batch_id'] not in progress.setdefault('processed_batches', []):
                 progress['processed_batches'].append(batch['batch_id'])
@@ -613,7 +725,7 @@ def _record_diag_json_miss(progress, batch_id, run_id=None):
     }, run_id)
 
 
-def _accum_usage(progress, usage):
+def _accum_usage(progress, usage, stage: str | None = None):
     """v8.8 新增：累计 token 用量。
 
     用 setdefault 而非直接下标：init_progress 明确承诺兼容旧 run
@@ -626,6 +738,14 @@ def _accum_usage(progress, usage):
     acc.setdefault('completion_tokens', 0)
     acc['prompt_tokens'] += usage.get('prompt_tokens', 0) or 0
     acc['completion_tokens'] += usage.get('completion_tokens', 0) or 0
+    if usage.get('estimated'):
+        acc['estimated'] = True
+    if stage:
+        # R2-04：阶段归属记账，成本账本据此拆分 other 桶
+        stages = progress.setdefault('stage_usage', {})
+        sacc = stages.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
+        sacc['prompt_tokens'] += usage.get('prompt_tokens', 0) or 0
+        sacc['completion_tokens'] += usage.get('completion_tokens', 0) or 0
 
 def _find_idx(chapters, cid):
     for i, c in enumerate(chapters):
@@ -640,7 +760,7 @@ def _load_batches(chapters, output_path, body_token_limit,
     按上下文窗口先扣掉蓝图/风格/规则等脚手架后算得。用 token 而非字数的原因见
     core/budget.py 的模块文档。
     """
-    groups = []  # list of (group_key, [chapter_dict])
+    groups: list = []  # list of (group_key, [chapter_dict])
     for ch in chapters:
         if ch.get('is_empty'):
             continue
@@ -681,7 +801,7 @@ def _build_cross_batch_virtual(chapters, batches, virtual_map):
     for b in batches:
         for cid in b['chapter_ids']:
             vid_to_batch[cid] = b['batch_id']
-    orig_to_batches = {}
+    orig_to_batches: dict = {}
     for v in virtual_map:
         orig = v['original_id']
         bid = vid_to_batch.get(v['virtual_id'])
@@ -697,7 +817,7 @@ def _build_cross_batch_virtual(chapters, batches, virtual_map):
 
 def _build_overlap(chapters, prev_chapter_ids, output_path, overlap_limit):
     """回溯时按 original_id 合并虚拟章。overlap_limit 单位为 token（与单批预算一致）。"""
-    logical = {}  # original_id -> list[(order, text)]
+    logical: dict = {}  # original_id -> list[(order, text)]
     for cid in prev_chapter_ids:
         ch = chapters[_find_idx(chapters, cid)]
         if ch.get('is_empty'):
@@ -715,7 +835,8 @@ def _build_overlap(chapters, prev_chapter_ids, output_path, overlap_limit):
         parts.sort(key=lambda x: x[0])
         merged.append((key, "".join(t for _, t in parts)))
     
-    result_parts, total = [], 0
+    result_parts: list = []
+    total = 0
     for _key, text in reversed(merged):
         if total + estimate_tokens(text) > overlap_limit and result_parts:
             break
@@ -792,8 +913,3 @@ def _parse_diag_json(result: str, batch_id: int) -> dict | None:
     obj["gaps"] = normalized
     return obj
 
-async def _wait_pause():
-    """等待用户恢复。心跳由 pipeline_runner._heartbeat_loop 统一负责。"""
-    while not state.pause_event.is_set():
-        if state.stop_requested: raise asyncio.CancelledError()
-        await asyncio.sleep(1.0)

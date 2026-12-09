@@ -9,8 +9,9 @@
  * 为什么统一走 apiFetch 而不是各处手写 headers：调用点有 20 多处，漏一处就是
  * 一个静默失效的功能（而且 401 的表现往往是界面空数据，很难联想到鉴权）。
  *
- * 开发/测试模式下后端不启用鉴权（未注入 token 即放行），此时这里不发该头，
- * 请求依然通过。
+ * 注意默认口径（与 utils/auth.py 一致）：未注入 token 时后端是**默认拒绝**
+ * 的（安全优先），只有显式设置 TEXTFORGE_DEV=1 的开发/测试模式才放行；
+ * 不要按「没 token 也能通」去排查问题。
  */
 
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -42,13 +43,19 @@ export async function initAuth(): Promise<void> {
   }
 }
 
+/** 默认请求超时（毫秒）。R2-17：原先 apiFetch 无任何超时，后端
+ * 卡死时请求永久挂起、界面假死。调用方传了自己的 signal 时以
+ * 调用方为准（其超时/取消语义优先）。 */
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
 /** 带 token 的 fetch。所有对后端的请求都应走这个。 */
 export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers: Record<string, string> = {
     ...(init.headers as Record<string, string> | undefined),
     ...authHeaders(),
   };
-  return fetch(input, { ...init, headers });
+  const signal = init.signal ?? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS);
+  return fetch(input, { ...init, headers, signal });
 }
 
 export interface BusyRetryOptions {

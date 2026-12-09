@@ -6,12 +6,6 @@ logger = logging.getLogger("textforge")
 # D2：流式输出节流阈值（SSE 增量最少多少字符冲刷一次），可用环境变量覆盖
 STREAM_THROTTLE = int(os.environ.get("TEXTFORGE_STREAM_THROTTLE", "80"))
 
-def pick_model(req, phase: str) -> str:
-    """P4.1 分阶段模型：models[phase] 优先，缺省回退到单一 req.model。
-    phase ∈ {diagnose, blueprint, refactor, stitch}，未配置则用全局 model，旧行为不变。"""
-    return pick_endpoint(req, phase)["model"]
-
-
 def _host_of(u: str) -> str:
     """取主机名（忽略 scheme/端口），本机回环统一成 localhost。
 
@@ -203,6 +197,10 @@ async def call_with_retry(client, api_url, payload, sse_emit_fn, run_id, max_ret
     - RateLimitError（429）：按 Retry-After / 退避重试
     - 网络错误：指数退避重试
 
+    注意：max_retries 只约束限流/空响应/网络错误；业务契约错误
+    （RetryableBusinessError）恒只重试 1 次（见下方分支），不受
+    max_retries 影响——参数名容易误读，特此注明（R2 未编号项）。
+
     on_retry(payload, exc) -> None：业务契约错误重试前的钩子，用来**改写 payload**
     把「上一次错在哪」喂回模型。没有它时重试是完全相同的请求，模型无从纠正，
     只能靠采样随机性碰运气（实测同一批一次过、一次不过，整批耗时白扔）。
@@ -212,7 +210,7 @@ async def call_with_retry(client, api_url, payload, sse_emit_fn, run_id, max_ret
     后者抛出的异常根本进不了 except 分支，重试形同虚设
     （历史上「===CHAPTER_BREAK=== 数量不符」就是这么一直不重试的）。
     """
-    last_exc = None
+    last_exc: Exception | None = None
     for attempt in range(max_retries):
         try:
             result, usage = await _stream_call(client, api_url, payload, sse_emit_fn, run_id)
@@ -250,16 +248,42 @@ async def call_with_retry(client, api_url, payload, sse_emit_fn, run_id, max_ret
             await asyncio.sleep(2 * (attempt + 1))
         except FatalAPIError:
             raise
+    assert last_exc is not None  # loop only falls through after a recorded failure
     raise last_exc
+
+def _parse_retry_after(value: str | None) -> int | None:
+    """解析 Retry-After 头（R3 P2-16）：优先整数秒；HTTP-date 形式
+    （RFC 允许、部分网关/CDN 只发这种）换算为剩余秒数。旧实现
+    int() 失败即置 None，date 形式被完全忽略、退避短于服务端
+    要求连撞限流。无法解析返回 None 走默认退避。"""
+    if not value:
+        return None
+    try:
+        return max(0, int(value.strip()))
+    except (ValueError, AttributeError):
+        pass
+    try:
+        import datetime as _dt
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(value)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return max(0, int((dt - _dt.datetime.now(_dt.timezone.utc)).total_seconds()))
+    except (TypeError, ValueError):
+        return None
+
 
 async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
     """v8.8 修正：
     1. 直接发完整 payload；仅当收到 400 且错误文本与 stream_options 相关时才降级重试。
     2. 不再依赖 httpx.HTTPStatusError（stream 不会自动 raise），显式处理状态码。"""
-    full_text = []
+    full_text: list = []
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     # #2 流式增量节流缓冲：累计 content 到阈值再一次性 emit，避免碎片事件放大 SSE 流量
-    _stream = {"buf": ""}
+    _stream: dict = {"buf": ""}
 
     def _flush_stream_chunk():
         if sse_emit_fn and _stream["buf"]:
@@ -293,12 +317,7 @@ async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
                     return await _do(clean)
                 raise FatalAPIError("api_error", resp.status_code, text[:500])
             elif resp.status_code == 429:   # P0.4：限流，读取 Retry-After 供上层按秒重试
-                retry_after = None
-                if resp.headers.get("retry-after"):
-                    try:
-                        retry_after = int(resp.headers["retry-after"])
-                    except ValueError:
-                        retry_after = None
+                retry_after = _parse_retry_after(resp.headers.get("retry-after"))
                 await resp.aread()
                 raise RateLimitError(retry_after)
             elif resp.status_code != 200:
@@ -311,9 +330,19 @@ async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
                     observe_overflow(api_url, req_payload.get("model", ""), ov[1])
                     raise ContextOverflowError(ov[0], ov[1], _body)
                 raise FatalAPIError("api_error", resp.status_code, _body[:500])
+            # R2 未编号项：流式累积长度上限——异常服务端无限推流时
+            # 内存无界增长。软上限取 max_tokens 的 8 倍字符（中文
+            # 约 1 token/字、英文约 4 字/token，均留足余量），
+            # 超限按 FatalAPIError 中止而不是继续吃内存。
+            _cap_chars = int(payload.get("max_tokens") or 8192) * 8
             async for line in resp.aiter_lines():
                 chunk = _process_sse_line(line, full_text, usage)
                 if chunk:
+                    _stream["chars"] = _stream.get("chars", 0) + len(chunk)
+                    if _stream["chars"] > _cap_chars:
+                        raise FatalAPIError(
+                            "stream_too_long", 0,
+                            f"流式输出超过软上限 {_cap_chars} 字符，已中止")
                     _stream["buf"] += chunk
                     if len(_stream["buf"]) >= STREAM_THROTTLE:
                         _flush_stream_chunk()
@@ -323,6 +352,18 @@ async def _stream_call(client, api_url, payload, sse_emit_fn, run_id):
     text = "".join(full_text).strip()
     if not text:
         raise EmptyContentError("API 返回空内容")
+    if not usage.get("prompt_tokens") or not usage.get("completion_tokens"):
+        # 服务端未回 usage（R2-04）或只回了单边（R3 P1-15）：缺失的一边
+        # 按本地估算回填并标记 estimated=True。旧实现要求两边同时为 0
+        # 才回填，单边缺失时另一边静默记 0、账本还不带估算标志。
+        from utils.tokens import estimate_tokens
+        if not usage.get("prompt_tokens"):
+            prompt_text = "\n".join(
+                str(m.get("content") or "") for m in payload.get("messages") or [])
+            usage["prompt_tokens"] = estimate_tokens(prompt_text)
+        if not usage.get("completion_tokens"):
+            usage["completion_tokens"] = estimate_tokens(text)
+        usage["estimated"] = True
     return text, usage
 
 def _process_sse_line(line, full_text, usage):
@@ -335,8 +376,17 @@ def _process_sse_line(line, full_text, usage):
         return None
     try:
         obj = json.loads(data)
-        delta = obj.get("choices", [{}])[0].get("delta", {})
+        # R3 P1-15：usage 末帧的 choices 按 OpenAI 规范是空数组，
+        # 直接 [0] 会 IndexError 被下方 except 吞掉，整帧 usage 丢失。
+        choices = obj.get("choices") or [{}]
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        delta = first.get("delta", {}) or {}
         content = delta.get("content")
+        if not content:
+            # R3 P2-15：非流式风格帧兜底——部分兼容网关在 stream
+            # 模式下发 {"message": {"content": ...}} 帧，旧实现直接
+            # 丢弃、正文全丢后只剩 EmptyContentError 且无日志线索。
+            content = (first.get("message") or {}).get("content")
         if content:
             full_text.append(content)
         if obj.get("usage"):
@@ -349,4 +399,7 @@ def _process_sse_line(line, full_text, usage):
             if ct: usage["completion_tokens"] = ct
         return content if content else None
     except (json.JSONDecodeError, KeyError, IndexError):
+        # R3 P2-15：解析失败不再全静默——debug 级留下帧样本，
+        # 异常服务端排查时有线索（仓库 L1「不静默」口径）。
+        logger.debug(f"[api] SSE 帧解析失败（已跳过）: {line[:200]!r}")
         return None

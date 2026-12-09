@@ -73,6 +73,3 @@ def estimate_messages_tokens(messages) -> int:
     return total
 
 
-def estimate_payload_tokens(payload: dict) -> int:
-    """估算一次请求 payload 的**输入侧** token 数（不含 max_tokens 预留）。"""
-    return estimate_messages_tokens(payload.get("messages"))

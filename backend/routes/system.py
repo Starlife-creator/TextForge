@@ -13,6 +13,8 @@ from routes import state
 from utils.appdir import data_dir
 from utils.version import VERSION
 from utils.errors import raise_internal_error
+from utils.redact import _mask_url_query, _strip_url_credentials
+from urllib.parse import urlparse
 import logging
 
 router = APIRouter()
@@ -59,26 +61,12 @@ def _path(name: str) -> Path:
 
 
 def _port_file() -> dict:
-    """读取 port.json（一次），供 _port/_pid/system_info 共用，避免每个请求读多遍。"""
+    """读取 port.json（一次），供 system_info 共用，避免每个请求读多遍。"""
     try:
         data = json.loads(_path("PORT_FILE").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, json.JSONDecodeError):
         return {}
-
-
-def _port() -> int:
-    try:
-        return int(_port_file().get("port") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _pid() -> int:
-    try:
-        return int(_port_file().get("pid") or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 # ---------- 后端自身 ----------
@@ -268,7 +256,7 @@ async def system_open(payload: dict = Body(...)):
         raise HTTPException(404, f"路径不存在: {p}")
     try:
         if sys.platform == "win32":
-            os.startfile(str(p))          # type: ignore[attr-defined]
+            os.startfile(str(p))          # type: ignore[attr-defined, unused-ignore]
         elif sys.platform == "darwin":
             subprocess.Popen(["open", str(p)])
         else:
@@ -289,7 +277,30 @@ async def system_shutdown(payload: dict = Body(default={})):
         raise HTTPException(409, "流水线运行中，请先停止流水线或勾选强制关闭")
 
     async def _bye():
-        logger.info("[system] 收到停机指令，进程即将退出")
+        logger.info("[system] 收到停机指令，正在优雅停机")
+        # R3 P3-15（温和版）：退出前 best-effort 收尾——旧实现
+        # sleep 0.25s 直接 os._exit：流水线 finally 不执行、
+        # .tfproj.db 不 checkpoint，WAL 尾部事务在便携拷贝
+        # 目录时可能丢失。现先请求停流水线、等 task 收尾
+        # （上限约 3s，超时仍退出），再 checkpoint 当前输出
+        # 目录的 DB。完整优雅停机（等待全部闸门/多目录）
+        # 记入 R3 未落地清单。
+        if state.pipeline_running:
+            state.stop_requested = True
+        task = state.pipeline_task
+        if task is not None and not task.done():
+            for _ in range(30):
+                if task.done():
+                    break
+                await asyncio.sleep(0.1)
+        try:
+            from core.project_db import checkpoint_project_db
+
+            if state.current_output_path:
+                await asyncio.to_thread(
+                    checkpoint_project_db, Path(state.current_output_path))
+        except Exception as e:
+            logger.warning(f"[system] 停机前 checkpoint 失败（忽略）: {e}")
         await asyncio.sleep(0.25)
         os._exit(0)
 
@@ -298,6 +309,21 @@ async def system_shutdown(payload: dict = Body(default={})):
 
 
 # ---------- 模型服务 ----------
+
+def _validate_probe_url(api_url: str) -> None:
+    """探测类接口的 URL 入口校验（审计 M2）：与 validate_request_paths
+    同口径——只允许 http/https 且必须带主机名，杜绝拿 payload 的
+    api_url 去打任意协议/内网地址。"""
+    parsed = urlparse(api_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(422, "api_url 不合法：必须是 http(s):// 主机地址")
+
+
+def _safe_url(url: str) -> str:
+    """回显/日志前的 URL 脱敏：剥掉 userinfo 凭据（审计 M2），
+    并遮蔽查询串中的凭据参数（R3 P3-11）。"""
+    return _mask_url_query(_strip_url_credentials(url))
+
 
 def _models_candidates(api_url: str) -> list[str]:
     """从「API URL」推导模型列表端点的候选地址（按优先级）。
@@ -338,6 +364,7 @@ async def system_models(payload: dict = Body(...)):
     api_key = (payload.get("api_key") or "").strip()
     if not api_url:
         raise HTTPException(422, "缺少 api_url")
+    _validate_probe_url(api_url)
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -345,23 +372,23 @@ async def system_models(payload: dict = Body(...)):
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=8.0, read=15.0, write=8.0, pool=8.0),
                                  follow_redirects=True) as client:
         for cand in _models_candidates(api_url):
-            tried.append(cand)
+            tried.append(_safe_url(cand))
             try:
                 resp = await client.get(cand, headers=headers)
             except httpx.HTTPError as e:
-                errors.append(f"{cand} → {type(e).__name__}: {e}")
+                errors.append(f"{_safe_url(cand)} → {type(e).__name__}: {_safe_url(str(e))}")
                 continue
             if resp.status_code != 200:
-                errors.append(f"{cand} → HTTP {resp.status_code}")
+                errors.append(f"{_safe_url(cand)} → HTTP {resp.status_code}")
                 continue
             try:
                 data = resp.json()
             except json.JSONDecodeError:
-                errors.append(f"{cand} → 响应不是 JSON")
+                errors.append(f"{_safe_url(cand)} → 响应不是 JSON")
                 continue
             models = data.get("data") if isinstance(data, dict) else data
             if not isinstance(models, list):
-                errors.append(f"{cand} → 未找到模型数组")
+                errors.append(f"{_safe_url(cand)} → 未找到模型数组")
                 continue
             names = []
             for m in models:
@@ -369,8 +396,8 @@ async def system_models(payload: dict = Body(...)):
                     names.append(m)
                 elif isinstance(m, dict) and m.get("id"):
                     names.append(str(m["id"]))
-            logger.info(f"[system] 模型探测成功 {cand}，共 {len(names)} 个")
-            return {"ok": True, "endpoint": cand, "models": names, "tried": tried}
+            logger.info(f"[system] 模型探测成功 {_safe_url(cand)}，共 {len(names)} 个")
+            return {"ok": True, "endpoint": _safe_url(cand), "models": names, "tried": tried}
         logger.warning(f"[system] 模型探测失败: {errors}")
         return {"ok": False, "endpoint": None, "models": [], "tried": tried, "errors": errors}
 
@@ -387,6 +414,7 @@ async def system_llm_check(payload: dict = Body(...)):
         raise HTTPException(422, "缺少 api_url")
     if not model:
         raise HTTPException(422, "缺少 model")
+    _validate_probe_url(api_url)
     if not api_url.endswith("/chat/completions"):
         raise HTTPException(422, "API URL 必须是 .../chat/completions 对话端点，不能是 /models 列表端点")
     headers = {"Content-Type": "application/json"}
@@ -401,7 +429,7 @@ async def system_llm_check(payload: dict = Body(...)):
                                      follow_redirects=True) as client:
             resp = await client.post(api_url, json=body, headers=headers)
     except httpx.HTTPError as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}", "elapsed_ms": round((time.time()-t0)*1000)}
+        return {"ok": False, "error": f"{type(e).__name__}: {_safe_url(str(e))}", "elapsed_ms": round((time.time()-t0)*1000)}
     if resp.status_code != 200:
         # #6：上游响应片段属内部细节，只截断记入日志，不回传客户端。
         logger.warning("[system] 模型探测 HTTP %s: %s", resp.status_code, resp.text[:300])
@@ -448,14 +476,19 @@ async def system_context_probe(payload: dict = Body(...)):
     api_url = (payload.get("api_url") or "").strip()
     model = (payload.get("model") or "").strip()
     api_key = (payload.get("api_key") or "").strip()
+    # 审计 M1：proxy/ssl_verify 必须透传用户设置——此前硬编码 None/True，
+    # 自签证书与代理用户的上下文探测系统性失效且会给出误导性调参提示。
+    proxy = (payload.get("proxy") or "").strip() or None
+    ssl_verify = payload.get("ssl_verify", True)
     try:
         configured = int(payload.get("configured") or 0)
     except (TypeError, ValueError):
         configured = 0
     if not api_url:
         raise HTTPException(422, "缺少 api_url")
+    _validate_probe_url(api_url)
     ctx = await _detect_context(api_url, model, api_key,
-                                None, True)
+                                proxy, ssl_verify)
     detected, source = ctx["limit"], ctx["source"]
     mismatch = None
     if detected and configured and configured > detected:

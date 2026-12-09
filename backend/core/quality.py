@@ -89,8 +89,14 @@ def _snippet(text: str, idx: int, length: int, radius: int = 24) -> str:
     return ("…" if start > 0 else "") + body + ("…" if end < len(text) else "")
 
 
-def find_hits(text: str, needles) -> list[tuple[str, str]]:
-    """返回 (命中词, 上下文片段)，每个词只取第一次出现。"""
+def find_hits(text: str, needles, *, word_boundary_latin: bool = False) -> list[tuple[str, str]]:
+    """返回 (命中词, 上下文片段)，每个词只取第一次出现。
+
+    word_boundary_latin=True 时，纯拉丁字母 needle 改用词边界匹配
+    （R3 P2-14）：占位词 "todo" 是子串匹配会误伤 Mastodon、
+    "todo el mundo" 等正常正文并判 BAD。forbidden_canon / 旧名
+    映射是产品声明的字面子串口径，不走此参数、行为不变。
+    """
     low = text.casefold()
     hits: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -99,7 +105,13 @@ def find_hits(text: str, needles) -> list[tuple[str, str]]:
         key = needle.casefold()
         if len(needle) < 2 or key in seen:
             continue
-        idx = low.find(key)
+        if word_boundary_latin and key.isascii() and key.isalpha():
+            # 边界按 Unicode 字母判（é 等也算字母），防 método 这类
+            # 词内嵌 todo 被误命中；独立成词的 todo 仍命中（占位形态）。
+            m = re.search(rf"(?<![^\W\d_]){re.escape(key)}(?![^\W\d_])", low)
+            idx = m.start() if m else -1
+        else:
+            idx = low.find(key)
         if idx >= 0:
             seen.add(key)
             hits.append((needle, _snippet(text, idx, len(needle))))
@@ -287,7 +299,7 @@ def assess_batch_texts(
                 )
                 break
 
-        ph_hits = find_hits(recon, PLACEHOLDERS)
+        ph_hits = find_hits(recon, PLACEHOLDERS, word_boundary_latin=True)
         if ph_hits:
             needle, snippet = ph_hits[0]
             add(
@@ -522,7 +534,7 @@ def build_quality_report(
                     )
                     break
 
-            ph_hits = find_hits(recon, PLACEHOLDERS)
+            ph_hits = find_hits(recon, PLACEHOLDERS, word_boundary_latin=True)
             if ph_hits:
                 needle, snippet = ph_hits[0]
                 flag(

@@ -172,6 +172,78 @@ B4.1 ✅ 0bde150 | Rust 侧 `create_dir_all` 失败 ⇒ **不注入** `TEXTFORGE
 > **批 7 收口（2026-11-18）**：完成全站「现代东方书卷与铅字工坊」视觉升级与宣纸/墨砚双主题无缝贯通，同时修复 `App.vue` 漏导入 `HistoryModal`/`VersionsModal` 的隐性问题；前端四道门禁（`vue-tsc`、`eslint`、`prettier`、`vitest` 48 项 0.25s）全绿，后端零 `.py` 改动（`mypy` 53 文件全绿，本机受限沙箱下除 2 处系统 `_wmi`/`_ssl` DLL 限制外的 `pytest` 313 项 3.97s 全绿，合计实跑 361 项）。
 > 验证范围（批 7）：全量已跑（361 项 / 耗时 4.22s）
 
+## 2.9 批 8：2026-12-08 外部审计全面修复（分支 fix/audit-full-remediation）
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| H1 输入门禁+逐文件物化 | 单文件 100MB/总量 200MB 上限（可配），phase0 多文件逐个读→写→释放 | `tests/test_input_size_gate.py` | 改小上限后构造超限输入应被拒 |
+| H2 运行时哈希锁 | requirements.txt 全量哈希重生（368 条） | 全新 venv 实测安装+全量测试 | 锁文件与 .in 不一致时 CI 安装失败 |
+| H3 canon 并发+DB 对账 | 波次末单点合并 canon；progress 哈希对账 + db_sync_warning 上报 | `tests/test_wave_canon_and_db_reconcile.py` | 并发批内再现 load/save canon 即视为回归 |
+| M1/M2 探测口径+脱敏 | proxy/ssl_verify 透传、URL 校验、日志/回显 URL 剥凭据 | `tests/test_system_probe_hardening.py` | 带凭据 URL 出现在日志即回归 |
+| M5/M6/M7 字段边界 | 温度/长度/条数上限 + history 报错口径 + 前端不再落盘 proxy | `tests/test_config_hardening.py`（M6） | 超限字段被接受即回归 |
+| P0-1 EPUB 前端开关 | 优化项新增 EPUB 勾选并透传 export_epub | vue-tsc/vitest 全绿 | body 缺 export_epub 即回归 |
+| P1-1 canon 自动抽取 | 每波一次抽取：新人物/状态/新伏笔/回收，注入排序带陈旧度 | `tests/test_canon_extract.py` | 抽取失败必须返回 None 不崩流水线 |
+| P1-3 成本账本 | 按批 token 记账 + /api/status cost_ledger + 前端账本表 | `tests/test_cost_ledger_and_statement.py` | 分项之和须与总量对平 |
+| P1-4 AI 参与声明 | finalize 生成声明 txt + EPUB 首章 | 同上 | 声明缺失即回归 |
+| P2-1 去 AI 味润色 | polish_level off/light/standard + 校验回滚 | `tests/test_polish.py` | 校验不过必须整章回滚 |
+| M4/L4 工具链 | dev 依赖升级+哈希锁、CI dev 扫描转阻断、mypy 严格段扩 3 模块、engines.node | 三门实测（新工具链） | B904 存量 30 处仍豁免，独立治理 |
+| L1 静默异常补日志 | 点名 3 处 + 同类 3 处补 debug/warning | pytest 全绿 | — |
+| L2/L3/L5 | run_id 校验统一、版本复制拒符号链接、文档漂移 3 处 | `tests/test_versions_symlink_and_run_id.py` | — |
+
+> **批 8 收口（2026-12-08）**：后端 pytest 360 passed/1 skipped（基线 329）、ruff 全过、mypy 0 errors、regression/event-stream/e2e（147 项）全过；前端 vitest 48、vue-tsc 0、生产构建成功。**未落地**：① 巨型文件拆分（App.vue 3827 行、refactor.py 1231 行）——机械大重构需独立批次并配 UI 回归，本轮只完成 _check_run_id 去重；② ruff B904 存量 30 处（raise_internal_error 模式需逐处判定 from 语义）；③ canon 人物关系网/地点物品自动维护（模块自述的后续项，需图结构设计）。
+
+## 2.10 批 9：2026-12-08 第二轮审计（R2）全面修复（分支 fix/audit-r2-remediation）
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R2-01 canon 注入预算 | 伏笔 45% 预留+双向借用、已退场人物降级、已回收伏笔默认不注入、换行计入预算 | 模拟复测：35 人/25 伏笔场景伏笔注入 0→可达（总长 ≤1200）；60 章场景未回收伏笔 0/30→11/30 | `tests/test_canon.py` 注入率断言 |
+| R2-02 伏笔按 ID 回收 | 抽取按 id 回收+partial 部分回收态；子串匹配降为兜底、多命中不自动推进；新伏笔登记相似度去重 | `tests/test_canon_extract.py` | 描述子串多命中时自动推进即回归 |
+| R2-03 canon 合并语义 | identity 可更新、status 改 status_history 追加、别名统一索引、未命中更新进 pending_updates、截断打 warning | 同上 | status 被整串覆盖即回归 |
+| R2-04 成本账本补账 | canon 抽取/AI 拆章 usage 回传（stage 记账）、账本 stages 明细、差额 discrepancy 标记、无 usage 时 estimated 估算 | 合成复测：10 章口径低估 17.9%→0.0%（首轮实测基线 12.7%）；`tests/test_cost_ledger_and_statement.py` | canon/split_ai 调用不入账即回归 |
+| R2-07 波内逐批落盘 | 结果循环内每批成功立即 _save_progress | `tests/test_wave_persist_r2.py`（无修复时失败） | 波内后批失败时已完成批不在盘即回归 |
+| R2-08 BAD 硬门 | 空章/缺章落盘前拦截，不标 phase3_done、抛可恢复错误 | `tests/test_bad_chapter_gate_r2.py` | 空章进 completed_files 即回归 |
+| R2-09 sidecar 双开 | 旧实例存活（TCP 探测）时新实例写 boot 日志退出，不抢 port.json | `tests/test_sidecar_single_instance_r2.py` | 用 os.kill(pid,0) 探测即回归（Windows 误杀） |
+| R2-10 阶段名归一 | phase3→phase3-1 等映射、落盘断言、phase3 入口防线 | `tests/test_progress_migration.py` | 未知阶段名被落盘即回归 |
+| R2-11 canon 瘦身 | 出场改首/最近/次数计数、已回收超 10 条归档 canon_archive.json、next_fid 防 ID 碰撞、抽取档案段 3000 字封顶 | `tests/test_canon.py` | 归档后新伏笔 ID 与已归档碰撞即回归 |
+| R2-12 发布链锁定 | actions 全 pin commit SHA、PyInstaller 走哈希锁、顶层权限降 read、pip-audit 固定版本、.gitignore 补密钥规则、package-lock 版本对齐 | YAML 解析+check-ignore 实测 | 浮动 tag/浮动 pip install 回潮即回归 |
+| R2-13 成品元数据 | EPUB 透传作者+dcterms:modified、DOCX 核心属性写全、AI 声明进合并终稿（txt 末页/docx 首页） | `tests/test_metadata_r2.py` | dc:creator 恒空即回归 |
+| R2-14 诊断包隐私 | 路径掩码用户名、错误日志截断 500 字+URL 只留 host；K3 token 口径注释修正 | `tests/test_diagnostics.py` | 用户名出现在诊断包即回归 |
+| R2-15 e2e 假红 | 完成口径统一 wait_done、status 改轮询 | e2e 147/147 连续三轮全绿 | 单次采样断言回潮即回归 |
+| R2-05/06/16/17 前端 | status 轮询等值守卫+空闲退避、长列表分段渲染、日志 300 行窗、diff 端点轻量响应（实测 −37.5%）、apiFetch 30s 超时、异步组件分割（主包 190.85→147.40 kB） | vitest 48、vue-tsc 0、生产构建 | 主 chunk 回到单文件即回归 |
+| §3.1 关系网最小形态 | persons.relations 独立通道+history、assets 地点/物品台账 | `tests/test_canon_extract.py` | 关系再挤进 status 即回归 |
+| §3.2 拆分第一步 | refactor.py 1362→992 行：提示词簇→refactor_prompts.py、连续性函数→refactor_context.py（再导出兼容） | pytest/mypy/ruff 全绿 | — |
+| 死代码 | 约 50 行无调用代码删除（逐个 grep 核验） | 全量测试全绿 | — |
+
+> **批 9 收口（2026-12-08）**：后端 pytest 389 passed/1 skipped（批 8 基线 360）、ruff 全过、mypy 0 errors（58 文件）、regression/event-stream/e2e（147 项）全过；前端 vitest 48、vue-tsc 0、生产构建成功（主 JS 147.40 kB）。**未落地**：① 巨型文件拆分剩余步骤——Workbench 样式三分与子组件抽取、App.vue composables 化（usePrefs 先行）、regen 簇外移，属机械大重构后续批次；② ruff B904 存量 30 处——按 R2 §3.3 保持独立治理，不机械改写（raise_internal_error 模式需逐处判定 from 语义）；③ 前端弹窗 focus trap/焦点恢复（F-12）与 CSP connect-src 收紧（随机端口下无法枚举，维持 localhost 通配并记录在案）。
+
+## 2.11 批 10：2026-12-09 第三轮审计（R3）全面修复（分支 fix/audit-r3-remediation）
+
+五路分项审计共 75 项新发现（P1 canon/账本 15、P2 流水线/导出 19、P3 接口/安全 19、P4 前端 11、P5 测试/工具链 11；高 9 / 中 33 / 低 33），逐项报告见仓外 `~/workspace/repo-audits/textforge-audit-r3.md`（R3 编号与 P 编号映射）。
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R3-P1 canon/账本（15 项） | pending_updates 落盘消费、regen 消耗入账、预算互借救饿死、归档阈值与提示词截断修正等 | `tests/test_canon_r3.py`、`test_cost_ledger_r3.py`、`test_regen_usage_r3.py`、`test_api_usage_r3.py` | pending 再次无人消费即回归 |
+| R3-P2 流水线/导出（19 项） | 无空行长章虚拟化、版本满 10 恢复、polish 温度接线、EPUB/缝合/终稿边界、提示词哈希注册表 | `tests/test_splitter_r3.py` 等 9 个 r3 测试文件 | 提示词文本变更未重登记哈希即回归 |
+| R3-P3 接口/安全（19 项） | finally 落盘 run 守卫、restore 白名单、DB 损坏自愈、路径键规范化、SSE 脱敏与订阅上限、端口文件独占认领、输入封顶 | `tests/test_*_r3.py` 共 12 个文件 | DB 损坏再抛 DatabaseError 即回归 |
+| R3-P4 前端（11 项） | 非 diff 模式切章拉全文（防跨章污染）、SSE 重放闸门守卫、快捷键排除按钮焦点、fetchStatus 代次、三处慢响应代次守卫、重启去假报、异步组件兜底、日志截断明示、prefs 夹值、sse 单测 | vitest 52、vue-tsc 0、生产构建 | 轻量响应再降级全文即回归 |
+| R3-P5 测试/工具链（11 项） | chapter_ai/context_probe 迁 pytest（0%→86%/62%）、control/finalize 补用例（15%→32%/18%→53%）、canon 预算挤压用例、mypy 全局 check_untyped_defs+删自家包 ignore 后门（修 25 错误）、版本口径统一 3.12、.gitignore 补私钥规则、AGENTS.md 口径修正 | mypy 0 错误、pytest 全量 | check_untyped_defs 关回去即回归 |
+
+> **批 10 收口（2026-12-09）**：后端 pytest 499 passed/1 skipped（批 9 基线 389）、ruff 全过、mypy 0 errors（58 文件，全局 check_untyped_defs 已开）、regression/event-stream 全过、e2e 以净化 no_proxy 环境本机 Linux 重跑定性（结果见仓外报告）；前端 vitest 52、vue-tsc 0、生产构建成功。**未落地**：① P3-02 run_id 全面强制必填（需 e2e 同步改造）；② P3-14 整表重写改增量（已落 (mtime,size) 字数缓存）；③ P5-02 phase3/pipeline 本体假 LLM 夹具；④ P5-08 依赖重锁（含 mypy 2.x 大版本）留独立批次；⑤ workflow 改动（覆盖率门槛/三平台脚本/分支触发）提取至仓外 `tf-r3-build-check.yml.txt`；⑥ 遗留：regen 簇外移（与 refactor 内部深耦合）、Workbench 样式拆分、App.vue composables 化、B904 存量 30 处、CSP 收紧、组件挂载测试（缺 @vue/test-utils）。
+
+## 2.12 批 11：2026-12-09 R3 分支 CI 收绿（分支 fix/audit-r3-remediation）
+
+PR #4 首次 CI（run 48267345523）四条腿红：static 的 `format:check`、rust-nonwindows 的 `cargo audit`（8 个漏洞）、backend 的 Windows/macOS `pip install -r requirements-dev.txt`（`--require-hashes` 下缺平台依赖）。本批只修这三处，不动业务代码。
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R3-CI-1 排版 | `src/App.vue`、`src/api/sse.test.ts`、`src/components/SettingsModal.vue` 按 Prettier 重排（只改排版，不改行为） | `npm run format:check` 全绿、`npm run lint` exit 0、vitest 52 项通过 | 三文件再出现格式差异即 CI 红 |
+| R3-CI-2 dev 锁平台依赖 | 补 `pefile==2023.2.7`（win32）、`pywin32-ctypes==0.2.3`（win32）、`macholib==1.16.4`（darwin）、`colorama==0.4.6`（win32），带 `sys_platform` 标记与 sha256 | 本机 `pip install --dry-run -r requirements-dev.txt` exit 0；PyPI 查这 4 个包漏洞数均为 0 | 去掉任一条 ⇒ Windows/macOS runner 的安装步骤红 |
+| R3-CI-3 Cargo.lock 漏洞 | cookie 0.18.2→0.18.3、quinn-proto 0.11.18→0.11.19、quinn-udp 0.5.15→0.5.16、serde_json 1.0.151→1.0.157、url 2.5.8→2.5.9、form_urlencoded 1.2.2→1.2.3（url 2.5.9 的新下限）；锁内 textforge 0.13.1→0.13.2 与 Cargo.toml 对齐 | 6 个 checksum 逐条对照 crates.io 索引一致；OSV 核 8 条 RUSTSEC 的 fixed 版本均 ≤ 新版本；`cargo check` / `cargo test` 离线 exit 0、18 项通过、锁文件未被 cargo 改写 | 任一条退回旧版本 ⇒ `cargo audit` 红 |
+| R3-CI-4 Windows mypy | `os.startfile` 的 `# type: ignore[attr-defined]` 补 `unused-ignore`（R3 打开 `warn_unused_ignores` 后，win32 平台上该忽略变多余，windows-latest 的 mypy 步红） | mypy 1.19.1 / 1.13.0 在 win32/linux/darwin 三平台各 58 文件 0 错误；ruff 全过 | 去掉 `unused-ignore` ⇒ Windows mypy 步红 |
+| R3-CI-5 DB 自愈 | `_open_conn` 失败即关闭连接：原先损坏文件句柄未关，隔离改名在 Windows 撞 WinError 32，自愈必失败（Linux 可改名已打开文件，只在 Windows 复现）；`test_current_output_directory_allowed` 补桩 `os.startfile` | 本机 Windows `pytest tests -q` 491 passed / 9 skipped、regression 与 event-stream 全过 | 关掉失败分支的 `conn.close()` ⇒ 损坏 DB 用例在 Windows 红 |
+
+> **批 11 收口（2026-12-09）**：五个提交 ✅ c199036 / ✅ 6a9c412 / ✅ 0ef7a86 / ✅ a5bcf78 / ✅ 0db07e2 各只动一处。**未落地**：19 条 `cargo audit` 警告级条目（3 unsound / 10 unmaintained / 6 yanked）未处理——`cargo audit` 今日不因其失败，其中 glib ≥0.20 要 tauri 2.13 全栈升级，留独立批次；本机受限沙箱下的 9 项 skip（POSIX fsync、符号链接、权限、CI 专属）与 2 项最初红（已由 R3-CI-5 修掉）见上表；P5-08 依赖重锁（含 mypy 2.x）仍按批 10 收口留独立批次。
+
 ## 3. 本轮明确不做
 
 - **状态拆分 / 单写者队列**（R6+R7 的正解）：需要改 `progress_lock` 的所有权模型，属架构项，需拍板后单开一轮；本轮只落 B2.3 这种不动模型的半步。**重测条件**：若 `progress.json` 实际尺寸分布中位数 > 30 MB，或 `/api/status` p99 > 200 ms，必须启动。

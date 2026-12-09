@@ -70,8 +70,9 @@ let infoTimer: number | null = null;
 
 const filteredLogs = computed(() => {
   const f = logFilter.value.trim().toLowerCase();
-  if (!f) return logLines.value;
-  return logLines.value.filter((l) => l.toLowerCase().includes(f));
+  const lines = f ? logLines.value.filter((l) => l.toLowerCase().includes(f)) : logLines.value;
+  // R2-05：渲染只取最新 300 行（此前上限 1500，长日志整表渲染卡顿）
+  return lines.slice(-300);
 });
 
 const uptimeText = computed(() => {
@@ -145,12 +146,23 @@ async function doRestart() {
     say('ok', '重启指令已发出，等待新进程写入端口文件…');
     emit('reconnect');
     // 新进程起来要一点时间，轮询几次让 UI 自动跟上
+    // R3 P4-07：旧判定 `reachable || info.value` 中 info 是旧
+    // 进程的残留状态，新进程没起来也算「已重启」；且循环
+    // 超时后仍无条件报成功——假报成功会掩盖真实启动失败。
+    let back = false;
     for (let i = 0; i < 12; i++) {
       await new Promise((r) => setTimeout(r, 1000));
       await refreshInfo();
-      if (native.value?.reachable || info.value) break;
+      if (native.value?.reachable) {
+        back = true;
+        break;
+      }
     }
-    say('ok', '后端已重启');
+    if (back) {
+      say('ok', '后端已重启');
+    } else {
+      say('err', '等待超时：后端未在 12 秒内重新就绪，请查看日志确认新进程状态');
+    }
   });
 }
 
@@ -551,6 +563,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
         </div>
         <div class="log-path">
           {{ logPath || 'backend.log' }} · 已显示 {{ filteredLogs.length }}/{{ logTotal }} 行
+          <!-- R3 P4-09：内存保留上限触发时明示截断，不再静默丢弃 -->
+          <span v-if="logLines.length >= 1500">
+            · 视图仅保留最近 {{ logLines.length }} 行，更早日志已截断（完整内容见日志文件）
+          </span>
+          <span v-else-if="filteredLogs.length < logLines.length">
+            · 视图渲染最近 300 行（共保留 {{ logLines.length }} 行）
+          </span>
         </div>
         <div class="log-view" ref="logBoxRef">
           <div v-if="!filteredLogs.length" class="log-empty">暂无日志</div>

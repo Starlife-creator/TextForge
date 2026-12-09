@@ -1,16 +1,34 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, reactive, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
 import { waitForPort } from './api/backend';
 import { connectSSE, disconnectSSE, type SSEHandlers } from './api/sse';
-import SettingsModal from './components/SettingsModal.vue';
+// R3 P4-08：异步组件统一兜底——裸 defineAsyncComponent 在
+// chunk 加载失败（磁盘损坏/旧版本缓存）时只留空白且无任何
+// 提示。统一走 asyncComp：超时 20s、自动重试 2 次，仍失败
+// 则 fail 并把错误报到顶栏。
+function asyncComp(loader: () => Promise<any>) {
+  return defineAsyncComponent({
+    loader,
+    timeout: 20000,
+    onError(err: any, retry: () => void, fail: () => void, attempts: number) {
+      if (attempts <= 2) {
+        retry();
+      } else {
+        topError.value = `界面组件加载失败：${err?.message || err}，请刷新页面重试`;
+        fail();
+      }
+    },
+  });
+}
+const SettingsModal = asyncComp(() => import('./components/SettingsModal.vue'));
 import GateModal from './components/GateModal.vue';
-import HistoryModal from './components/HistoryModal.vue';
-import VersionsModal from './components/VersionsModal.vue';
+const HistoryModal = asyncComp(() => import('./components/HistoryModal.vue'));
+const VersionsModal = asyncComp(() => import('./components/VersionsModal.vue'));
 import RunStats from './components/RunStats.vue';
-import QualityModal from './components/QualityModal.vue';
-import ChapterReviewWorkbench from './components/ChapterReviewWorkbench.vue';
+const QualityModal = asyncComp(() => import('./components/QualityModal.vue'));
+const ChapterReviewWorkbench = asyncComp(() => import('./components/ChapterReviewWorkbench.vue'));
 import { isReviewWorkbenchPhase } from './api/chapters';
 import {
   applyThemeToRoot,
@@ -220,6 +238,11 @@ const reviewSplit = ref(false);
 const aiSplit = ref(true);
 const compareOutput = ref(false);
 const chapterSnapshots = ref(false);
+// #20/P0-1：EPUB 导出（后端 finalize/export_epub 已实现，此前前端无开关、
+// 用户根本开启不了）。默认关，勾选后随 StartRequest.export_epub 下发。
+const exportEpub = ref(false);
+// P2-1：去 AI 味工序档位（off/light/standard），随 StartRequest 下发
+const polishLevel = ref<'off' | 'light' | 'standard'>('off');
 const diagnoseJson = ref('');
 const showSplit = ref(false);
 const splitChapters = ref<any[]>([]);
@@ -248,6 +271,8 @@ function flushStream() {
 
 // 统计与提示
 const usageTokens = ref({ prompt: 0, completion: 0 });
+// P1-3：事后成本账本（后端 /api/status 的 cost_ledger，逐批 token 明细）
+const costLedger = ref<any | null>(null);
 // 单价（元 / 百万 token），0 = 本地模型不计费。只在折算时使用，不发给后端、不进日志。
 const priceInput = ref(0);
 const priceOutput = ref(0);
@@ -271,6 +296,16 @@ const estimateCostText = computed(() =>
 const batchStats = ref({ total: 0, phase1: 0, phase3: 0 });
 const chapterProgress = ref({ total: 0, done: 0 });
 const chapterRows = ref<{ id: string; label: string; status: string }[]>([]);
+// R2-05：长列表分段渲染（首 100 + 加载更多），千章时避免整表渲染
+const LIST_WINDOW = 100;
+const chapterRowsLimit = ref(LIST_WINDOW);
+const visibleChapterRows = computed(() => chapterRows.value.slice(0, chapterRowsLimit.value));
+// F-4：模板内联 filter 改 computed，避免每次渲染重算
+const reconstructedCount = computed(
+  () => chapterRows.value.filter((c) => c.status === 'reconstructed').length,
+);
+const splitChaptersLimit = ref(LIST_WINDOW);
+const visibleSplitChapters = computed(() => splitChapters.value.slice(0, splitChaptersLimit.value));
 const showChapterTree = ref(false);
 // 边跑边审三栏工作台状态：在 phase3 / phase3_accept / phase4 及已完成目录自动激活
 const rawPhase = ref('');
@@ -345,7 +380,9 @@ function persist() {
         tBlueprint: tBlueprint.value,
         tRefactor: tRefactor.value,
         tStitch: tStitch.value,
-        proxy: proxy.value,
+        // 刻意不持久化 proxy（审计 M5）：代理串常带账号密码
+        // （http://user:pass@host），明文写进 localStorage 与 apiKey
+        // 同属「凭据不落盘」约定，处理口径与下方 apiKey 一致。
         richText: richText.value,
         priceInput: priceInput.value,
         priceOutput: priceOutput.value,
@@ -376,13 +413,19 @@ function restore() {
     // 下限护栏：老版本可能存过 4096 之类的值，直接回填会让 /api/start 收到
     // 后端 ge=8000 拒绝的 422，而且报错很难懂。
     if (typeof p.contextWindow === 'number' && Number.isFinite(p.contextWindow))
-      contextWindow.value = Math.max(MIN_CONTEXT_WINDOW, Math.round(p.contextWindow));
+      // R3 P4-10：补上限夹值（旧版只有下限，篡改值可达天文数字）
+      contextWindow.value = Math.min(
+        2_000_000,
+        Math.max(MIN_CONTEXT_WINDOW, Math.round(p.contextWindow)),
+      );
     if (typeof p.authorStyle === 'string') authorStyle.value = p.authorStyle;
     // 白名单校验：localStorage 可能存着旧版/损坏的值，直接赋值会让
     // /api/start 收到非法 refactor_mode 而 422（提示还很难懂）。
     if (['full_rewrite', 'fidelity', 'fix_gaps', 'reskin'].includes(p.refactorMode))
       refactorMode.value = p.refactorMode;
-    if (typeof p.batchInterval === 'number') batchInterval.value = p.batchInterval;
+    // R3 P4-10：batchInterval 此前无任何夹值（负数/超大值直达后端）
+    if (typeof p.batchInterval === 'number' && Number.isFinite(p.batchInterval))
+      batchInterval.value = Math.min(3600, Math.max(0, Math.round(p.batchInterval)));
     if (typeof p.maxConcurrency === 'number')
       maxConcurrency.value = Math.min(4, Math.max(1, Math.round(p.maxConcurrency)));
     if (p.gates && typeof p.gates === 'object') {
@@ -404,7 +447,7 @@ function restore() {
     if (typeof p.aiSplit === 'boolean') aiSplit.value = p.aiSplit;
     if (typeof p.novelName === 'string') novelName.value = p.novelName;
     if (typeof p.sslVerify === 'boolean') sslVerify.value = p.sslVerify;
-    if (typeof p.proxy === 'string') proxy.value = p.proxy;
+    // 不恢复 proxy：见 persist() 处的说明（凭据不落盘，审计 M5）
     if (typeof p.richText === 'boolean') richText.value = p.richText;
     // 单价：只接受非负数字；损坏/负值一律回落到 0（= 本地不计费），不让它污染折算
     if (typeof p.priceInput === 'number' && p.priceInput >= 0) priceInput.value = p.priceInput;
@@ -416,7 +459,10 @@ function restore() {
       ['tRefactor', tRefactor],
       ['tStitch', tStitch],
     ] as const) {
-      if (typeof p[k] === 'number') ref.value = p[k];
+      // R3 P4-10：温度此前无夹值，篡改 localStorage 可写入
+      // -5/99 这类后端会拒绝或行为异常的值
+      if (typeof p[k] === 'number' && Number.isFinite(p[k]))
+        ref.value = Math.min(2, Math.max(0, p[k]));
     }
   } catch {
     /* 忽略损坏数据 */
@@ -426,11 +472,15 @@ function restore() {
 // C3：键盘快捷键（Space 暂停/恢复，Enter 确认当前弹窗）；输入组件内不触发
 function onKeydown(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null;
+  // R3 P4-03：按钮/链接焦点同样排除——否则 Enter 会同时触发
+  // 全局确认与按钮 click（如质检弹窗「停止」与强制导出并发）
   const typing =
     t &&
     (t.tagName === 'INPUT' ||
       t.tagName === 'TEXTAREA' ||
       t.tagName === 'SELECT' ||
+      t.tagName === 'BUTTON' ||
+      t.tagName === 'A' ||
       t.isContentEditable);
   if (typing) return;
   if (e.code === 'Space' && pipelineRunning.value && !e.repeat) {
@@ -547,13 +597,32 @@ onUnmounted(() => {
   persist();
 });
 
+// R2-05：轮询改自调度 setTimeout 并做空闲退避——运行中 5s；
+// 空闲时 5s→10s→20s→30s 封顶，避免无任务时整页每 5s 全量
+// 拉 status 并触发整树重渲染。有状态变化（running 切换）即重置。
+let statusPollDelay = 5000;
+async function statusPollTick() {
+  const wasRunning = pipelineRunning.value;
+  await fetchStatus();
+  if (pipelineRunning.value) {
+    statusPollDelay = 5000;
+  } else if (wasRunning) {
+    statusPollDelay = 5000;
+  } else {
+    statusPollDelay = Math.min(30_000, statusPollDelay * 2);
+  }
+  if (statusTimer !== null) {
+    statusTimer = window.setTimeout(() => void statusPollTick(), statusPollDelay);
+  }
+}
 function startStatusPolling() {
   stopStatusPolling();
-  statusTimer = window.setInterval(fetchStatus, 5000);
+  statusPollDelay = 5000;
+  statusTimer = window.setTimeout(() => void statusPollTick(), statusPollDelay);
 }
 function stopStatusPolling() {
   if (statusTimer !== null) {
-    clearInterval(statusTimer);
+    clearTimeout(statusTimer);
     statusTimer = null;
   }
 }
@@ -735,18 +804,24 @@ async function openQuality() {
   }
 }
 
+// R3 P4-05：输出目录探测代次守卫（慢响应不得以旧覆新）
+let outInfoGen = 0;
 async function refreshOutInfo() {
   if (!port.value || !outputPath.value) {
     outInfo.value = null;
     return;
   }
+  const gen = ++outInfoGen;
+  const pathSnap = outputPath.value;
   try {
     const res = await apiFetch(
-      `${apiBase()}/api/output/inspect?output_path=${encodeURIComponent(outputPath.value)}`,
+      `${apiBase()}/api/output/inspect?output_path=${encodeURIComponent(pathSnap)}`,
     );
-    outInfo.value = res.ok ? await res.json() : null;
+    const data = res.ok ? await res.json() : null;
+    if (gen !== outInfoGen) return;
+    outInfo.value = data;
   } catch {
-    outInfo.value = null;
+    if (gen === outInfoGen) outInfo.value = null;
   }
 }
 async function clearOutputDir() {
@@ -789,13 +864,30 @@ watch([port, () => pipelineRunning.value], () => {
   refreshOutInfo();
 });
 
+let statusInFlight = false;
+// R3 P4-04：状态代次——SSE 终态事件递增，终态前发出的在飞
+// fetchStatus 返回时若代次已变则整份丢弃，避免旧阶段回退
+// rawPhase 且轮询已停、无人再纠正。
+let statusGen = 0;
 async function fetchStatus(): Promise<boolean> {
   if (!port.value) return false;
+  // R2-17/R2-05：在飞守卫——上一发未回时不再叠发（慢后端下轮询
+  // 请求会排队堆积）
+  if (statusInFlight) return false;
+  statusInFlight = true;
+  const gen = statusGen;
   try {
     const q = outputPath.value ? `?output_path=${encodeURIComponent(outputPath.value)}` : '';
     const res = await apiFetch(`http://127.0.0.1:${port.value}/api/status${q}`);
-    if (!res.ok) return false;
+    if (!res.ok) {
+      statusInFlight = false;
+      return false;
+    }
     const s = await res.json();
+    if (gen !== statusGen) {
+      statusInFlight = false;
+      return false;
+    }
     // R10：这两个字段过去被前端整个忽略。progress.json 读坏了 / 闸门超时暂停时，
     // 界面显示的是「一片空白，像什么都没跑」，而真相在响应的这两个字段里。
     if (s.progress_error) topError.value = `进度文件读不了：${s.progress_error}`;
@@ -837,7 +929,11 @@ async function fetchStatus(): Promise<boolean> {
       prompt: s.usage?.prompt_tokens || 0,
       completion: s.usage?.completion_tokens || 0,
     };
-    if (s.summaries) summaries.value = s.summaries;
+    if (s.cost_ledger) costLedger.value = s.cost_ledger;
+    // R2-05：大对象等值守卫——内容没变就不赋值，避免每轮询
+    // 触发整树重渲染（status 响应里 chapters/summaries 是大头）
+    if (s.summaries && JSON.stringify(s.summaries) !== JSON.stringify(summaries.value))
+      summaries.value = s.summaries;
     // 用 typeof 判断而非真值：0 也是合法状态（新一轮更短、或尚未开始），
     // 真值判断会让进度条/总数残留上一轮 run 的旧数字。
     if (typeof s.total_chapters === 'number') totalChapters.value = s.total_chapters;
@@ -852,7 +948,11 @@ async function fetchStatus(): Promise<boolean> {
         total: s.total_logic_chapters || 0,
         done: s.reconstructed_chapters || 0,
       };
-    if (Array.isArray(s.chapters_summary)) chapterRows.value = s.chapters_summary;
+    if (
+      Array.isArray(s.chapters_summary) &&
+      JSON.stringify(s.chapters_summary) !== JSON.stringify(chapterRows.value)
+    )
+      chapterRows.value = s.chapters_summary;
     reviewSummary.value =
       s.review_summary && typeof s.review_summary === 'object' ? s.review_summary : null;
     if (typeof s.current_phase === 'string') rawPhase.value = s.current_phase;
@@ -905,10 +1005,12 @@ async function fetchStatus(): Promise<boolean> {
         addLog('已恢复质检决策（刷新后重开）', 'err');
       }
     }
+    statusInFlight = false;
     return true;
   } catch {
     // 轮询失败静默，等待下一次。返回 false 表示「本轮没有拿到权威状态」，
     // 调用方不能据此判定流水线已停。
+    statusInFlight = false;
     return false;
   }
 }
@@ -995,11 +1097,15 @@ function handleSSEEvent(event: string, payload: any) {
       if (payload.message) addLog(payload.message);
       break;
     case 'stream_chunk':
+      // R3 P4-02：重放的流式块不得重复追加到预览
+      if (payload._replay) break;
       // #2 节流后的流式增量：再按帧合并，避免逐 chunk 触发全量重渲染。
       streamBuf += payload.text || '';
       if (!streamRaf) streamRaf = requestAnimationFrame(flushStream);
       break;
     case 'split_ready':
+      // R3 P4-02：重放不得把已确认的闸门重新锁上（口径同轮询恢复）
+      if (payload._replay && isGateSettled('split')) break;
       // P0.3：拆书完成，等待用户确认拆分后进入诊断
       splitChapters.value = payload.chapters || [];
       splitDetection.value = payload.detection || null;
@@ -1007,6 +1113,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`拆书完成，共 ${splitChapters.value.length} 章，请确认`, 'warn');
       break;
     case 'fix_ready':
+      // R3 P4-02：重放守卫（同 split_ready）
+      if (payload._replay && isGateSettled('fix')) break;
       // fix_gaps 闭环：诊断断层清单已就绪，等待勾选确认
       fixGaps.value = payload.gaps || [];
       fixSelected.value = fixGaps.value.map((g: any) => g.id).filter(Boolean);
@@ -1014,6 +1122,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`断层诊断完成，共 ${fixGaps.value.length} 项，请勾选需要修复的断层`, 'warn');
       break;
     case 'accept_ready':
+      // R3 P4-02：重放守卫，键口径同 confirmAccept 的 markGateSettled
+      if (payload._replay && isGateSettled('accept:' + payload.batch_id)) break;
       // 逐章验收门：本批重构稿已产出，等待验收
       rawPhase.value = 'phase3_accept';
       reviewRefreshTick.value++;
@@ -1023,6 +1133,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`批次 ${payload.batch_id} 重构稿已产出，请验收后继续`, 'warn');
       break;
     case 'qc_failed':
+      // R3 P4-02：重放守卫（同 split_ready）
+      if (payload._replay && isGateSettled('qc')) break;
       // 质检拦截导出门：展示质检问题，供用户选择强制导出或停止
       rawPhase.value = 'phase3_qc';
       reviewRefreshTick.value++;
@@ -1066,7 +1178,8 @@ function handleSSEEvent(event: string, payload: any) {
       currentPhase.value = '完成';
       reviewRefreshTick.value++;
       closeAllGates();
-      stopStatusPolling(); // 空闲期不空转轮询；下次 startPipeline 会重新拉起
+      stopStatusPolling();
+      statusGen++; // 空闲期不空转轮询；下次 startPipeline 会重新拉起
       // 不再断开 SSE：后端 /api/events 会「跟随」current_run_id，
       // 保持连接才能让下一次 run 自动接上；断开等于把流打死且不再重连。
       topTip.value = `全部完成！成品在：${payload.output_dir}\\03_final`;
@@ -1081,6 +1194,7 @@ function handleSSEEvent(event: string, payload: any) {
       // 残留一个「停止/强制导出」弹窗会全屏锁死界面，用户连关闭按钮都点不到。
       closeAllGates();
       stopStatusPolling();
+      statusGen++;
       topTip.value = '流水线已停止，进度已保留；再次点击"开始重构"可从断点继续';
       addLog('流水线已停止', 'warn');
       stopElapsed();
@@ -1097,6 +1211,7 @@ function handleSSEEvent(event: string, payload: any) {
       pipelineRunning.value = false;
       closeAllGates();
       stopStatusPolling();
+      statusGen++;
       topError.value = payload.message || payload.code || '未知错误';
       stopElapsed();
       refreshHistory();
@@ -1242,6 +1357,8 @@ function buildStartBody() {
     ),
     compare_output: compareOutput.value,
     chapter_snapshots: chapterSnapshots.value,
+    export_epub: exportEpub.value,
+    polish_level: polishLevel.value,
     diagnose_json: diagnoseJson.value || null,
     proxy: proxy.value || null,
     ssl_verify: sslVerify.value,
@@ -1547,18 +1664,21 @@ async function exportLog() {
   addLog(`已导出日志（${eventLog.value.length} 条）`);
 }
 
+// R3 P4-05：对照正文代次守卫（快速切换章节时慢响应不覆盖当前选中）
+let cmpTextGen = 0;
 async function loadComparisonText() {
   if (!port.value || !outputPath.value || !comparisonSel.value) {
     comparisonText.value = '';
     return;
   }
+  const gen = ++cmpTextGen;
+  const selSnap = comparisonSel.value;
   try {
-    comparisonText.value = await fetchComparisonText(
-      port.value,
-      outputPath.value,
-      comparisonSel.value,
-    );
+    const text = await fetchComparisonText(port.value, outputPath.value, selSnap);
+    if (gen !== cmpTextGen) return;
+    comparisonText.value = text;
   } catch (e: any) {
+    if (gen !== cmpTextGen) return;
     comparisonText.value = '';
     topError.value = `对照正文读取失败：${e.message}`;
   }
@@ -1871,6 +1991,8 @@ const canStart = computed(
             <option value="md">md</option>
             <option value="docx">docx</option>
           </select>
+          <!-- R3 遗留项：明示输出格式口径，避免用户误以为可选 -->
+          <span class="hint">输出格式随输入格式（如需 docx 成品，请用 docx 输入）</span>
         </div>
 
         <div class="row">
@@ -2017,7 +2139,7 @@ const canStart = computed(
         </div>
 
         <details class="adv">
-          <summary>优化项：左右对照 / 章快照 / 诊断 JSON</summary>
+          <summary>优化项：左右对照 / 章快照 / EPUB 导出 / 去 AI 味 / 诊断 JSON</summary>
           <div class="row">
             <label class="rich"
               ><input v-model="compareOutput" type="checkbox" />
@@ -2025,10 +2147,26 @@ const canStart = computed(
             >
           </div>
           <div class="row">
+            <label
+              class="rich"
+              title="收尾时在成品目录额外产出一本带导航目录的 .epub，适合自出版与阅读器导入"
+              ><input v-model="exportEpub" type="checkbox" /> EPUB 导出（成品目录额外产出
+              .epub）</label
+            >
+          </div>
+          <div class="row">
             <label class="rich"
               ><input v-model="chapterSnapshots" type="checkbox" />
               章快照（保留重构初稿与缝合终稿）</label
             >
+          </div>
+          <div class="row">
+            <label>去 AI 味</label>
+            <select v-model="polishLevel">
+              <option value="off">关（默认）</option>
+              <option value="light">轻度（只处理明显模板腔）</option>
+              <option value="standard">标准（文风层全面处理）</option>
+            </select>
           </div>
           <div class="row">
             <label>诊断JSON目录</label>
@@ -2329,6 +2467,8 @@ const canStart = computed(
           :batch-stats="batchStats"
           :chapter-progress="chapterProgress"
           :usage-tokens="usageTokens"
+          :cost-ledger="costLedger"
+          :unit-price="unitPrice"
           :spent-text="spentText"
           :elapsed="elapsed"
           :pipeline-running="pipelineRunning"
@@ -2343,18 +2483,27 @@ const canStart = computed(
             class="tree-toggle tabular"
             @click="showChapterTree = !showChapterTree"
           >
-            {{ showChapterTree ? '▾' : '▸' }} 章节概览（{{
-              chapterRows.filter((c) => c.status === 'reconstructed').length
-            }}/{{ chapterRows.length }} 已重构）
+            {{ showChapterTree ? '▾' : '▸' }} 章节概览（{{ reconstructedCount }}/{{
+              chapterRows.length
+            }}
+            已重构）
           </button>
         </div>
         <div v-if="showChapterTree && chapterRows.length" class="tree-box">
-          <div v-for="c in chapterRows" :key="c.id" class="tree-row">
+          <div v-for="c in visibleChapterRows" :key="c.id" class="tree-row">
             <span class="split-id">{{ c.label }}</span>
             <span class="badge" :class="c.status === 'reconstructed' ? 'ok' : ''">{{
               c.status === 'reconstructed' ? '已重构' : '待处理'
             }}</span>
           </div>
+          <button
+            v-if="chapterRowsLimit < chapterRows.length"
+            type="button"
+            class="tree-toggle"
+            @click="chapterRowsLimit += LIST_WINDOW"
+          >
+            加载更多（剩余 {{ chapterRows.length - chapterRowsLimit }} 章）
+          </button>
         </div>
 
         <div v-if="streamingText" class="stream-box">
@@ -2401,8 +2550,8 @@ const canStart = computed(
         :regenerating-ids="regenerating"
         @regen="regenChapter"
         @review-updated="fetchStatus"
-        @log="(msg, lvl) => addLog(msg, lvl)"
-        @error="(msg) => (topError = msg)"
+        @log="(msg: string, lvl: any) => addLog(msg, lvl)"
+        @error="(msg: string) => (topError = msg)"
       />
     </main>
 
@@ -2417,11 +2566,19 @@ const canStart = computed(
         <template v-if="splitDetection.reason">· {{ splitDetection.reason }}</template>
       </p>
       <div class="sum-list">
-        <div v-for="(c, i) in splitChapters" :key="i" class="split-row">
+        <div v-for="(c, i) in visibleSplitChapters" :key="i" class="split-row">
           <span class="split-id">{{ c.title || c.filename }}</span>
           <span v-if="c.is_virtual" class="badge paused">虚拟段</span>
           <span v-if="c.is_empty" class="badge err2">空章</span>
         </div>
+        <button
+          v-if="splitChaptersLimit < splitChapters.length"
+          type="button"
+          class="tree-toggle"
+          @click="splitChaptersLimit += LIST_WINDOW"
+        >
+          加载更多（剩余 {{ splitChapters.length - splitChaptersLimit }} 章）
+        </button>
       </div>
       <!-- 兜底：规则与 AI 都搞不定的创新排版，让用户直接给出章节标题行 -->
       <details class="redo-split">

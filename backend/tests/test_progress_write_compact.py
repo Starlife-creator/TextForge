@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import os
 from pathlib import Path
 
@@ -34,7 +35,10 @@ def test_compact_write_still_fsyncs(tmp_path, fsync_spy):
     """把 `sync` 默认改成 False（或 pretty=False 分支不 fsync）⇒ 本用例红。"""
     p = tmp_path / "progress.json"
     atomic_write_json(p, DATA, pretty=False, sync=True)
-    assert len(fsync_spy) == 1, "紧凑写悄悄省掉了 fsync：掉电语义被排版开关换了"
+    # R3 P3-12 起多一次目录 fsync（replace 后目录项落盘），
+    # Windows 跳过目录 fsync 故为 1
+    assert len(fsync_spy) == (1 if sys.platform == "win32" else 2), \
+        "紧凑写悄悄省掉了 fsync：掉电语义被排版开关换了"
     assert json.loads(p.read_text(encoding="utf-8")) == DATA
 
 
@@ -47,7 +51,7 @@ def test_sync_false_is_opt_in(tmp_path, fsync_spy):
 def test_default_path_still_fsyncs_and_pretty(tmp_path, fsync_spy):
     p = tmp_path / "report.json"
     atomic_write_json(p, DATA)
-    assert len(fsync_spy) == 1
+    assert len(fsync_spy) == (1 if sys.platform == "win32" else 2)  # R3 P3-12 目录 fsync
     assert p.read_text(encoding="utf-8").count("\n") > 1, "默认仍是 pretty（人读的报告）"
 
 
@@ -56,7 +60,7 @@ def test_save_progress_dict_writes_compact_and_syncs(tmp_path, fsync_spy):
     p = tmp_path / "progress.json"
     save_progress_dict(p, DATA)
     raw = p.read_text(encoding="utf-8")
-    assert len(fsync_spy) == 1
+    assert len(fsync_spy) == (1 if sys.platform == "win32" else 2)  # R3 P3-12 目录 fsync
     assert "\n  " not in raw and '": ' not in raw, f"仍是缩进/默认分隔符写法：{raw[:80]!r}"
     assert json.loads(raw) == DATA
 

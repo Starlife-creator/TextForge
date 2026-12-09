@@ -98,6 +98,13 @@ const filteredChapters = computed(() =>
     searchMatchedNums: searchMatchedNums.value,
   }),
 );
+// R2-05：章节列表分段渲染（首 100 + 加载更多）
+const WB_LIST_WINDOW = 100;
+const listLimit = ref(WB_LIST_WINDOW);
+const visibleChapters = computed(() => filteredChapters.value.slice(0, listLimit.value));
+watch(filterTab, () => {
+  listLimit.value = WB_LIST_WINDOW;
+});
 
 const selectedAuditItem = computed(() =>
   selectedChapterNum.value != null
@@ -160,11 +167,15 @@ function reviewBadgeClass(c: ChapterSummaryItem): string {
   return 'wb-pill ready';
 }
 
+let listGen = 0;
 async function reloadList(autoSelectFirstReady = false) {
   if (!props.port || !props.outputPath) return;
+  // F-7：请求代次——慢响应晚于新触发返回时丢弃，避免以旧覆新
+  const gen = ++listGen;
   loadingList.value = true;
   try {
     const data = await fetchChapterList(props.port, props.outputPath);
+    if (gen !== listGen) return;
     chapters.value = data.chapters || [];
     totalChapters.value = data.total || 0;
     readyCount.value = data.ready_count || 0;
@@ -190,7 +201,7 @@ async function reloadList(autoSelectFirstReady = false) {
       if (
         curRow &&
         curRow.status === 'ready_for_review' &&
-        !currentDiff.value.refactored_text &&
+        !currentDiff.value.has_refactored &&
         curRow.char_refactored > 0
       ) {
         await loadChapterDiff(selectedChapterNum.value);
@@ -203,20 +214,50 @@ async function reloadList(autoSelectFirstReady = false) {
   }
 }
 
-async function loadChapterDiff(chapterNum: number) {
+let diffGen = 0;
+async function loadChapterDiff(chapterNum: number, full = false) {
   if (!props.port || !props.outputPath) return;
+  const gen = ++diffGen;
   loadingDiff.value = true;
   localNotice.value = '';
   try {
-    const d = await fetchChapterDiff(props.port, chapterNum, props.outputPath);
+    // R3 P4-01：非 diff 模式（并排/编辑）下任何入口都必须拉全文。
+    // R2-06 仅在模式切换瞬间补拉，切章/后台刷新/保存回拉走轻量
+    // 响应覆盖全文：并排两栏变空白，编辑模式 draftText 残留
+    // 上一章正文，误存即跨章正文污染（数据损坏级）。
+    const needFull = full || centerMode.value !== 'diff';
+    const d = await fetchChapterDiff(props.port, chapterNum, props.outputPath, needFull);
+    if (gen !== diffGen) return;
+    // 轻量响应不得降级同章已有全文：合并保留旧 texts 字段
+    if (
+      !d.texts_included &&
+      currentDiff.value?.texts_included &&
+      currentDiff.value.chapter_num === d.chapter_num
+    ) {
+      d.original_text = currentDiff.value.original_text;
+      d.refactored_text = currentDiff.value.refactored_text;
+      d.texts_included = true;
+    }
     currentDiff.value = d;
-    draftText.value = d.refactored_text || '';
+    if (d.texts_included) draftText.value = d.refactored_text || '';
   } catch (e: any) {
     emit('error', `读取第 ${chapterNum} 章对照失败：${e?.message || e}`);
   } finally {
     loadingDiff.value = false;
   }
 }
+
+// R2-06：切换到并排/编辑模式时才懒加载全文（diff 模式不需要）
+watch(centerMode, async (mode) => {
+  if (
+    mode !== 'diff' &&
+    currentDiff.value &&
+    !currentDiff.value.texts_included &&
+    selectedChapterNum.value != null
+  ) {
+    await loadChapterDiff(selectedChapterNum.value, true);
+  }
+});
 
 async function selectChapter(c: ChapterSummaryItem) {
   if (isEditDirty.value) {
@@ -300,12 +341,18 @@ async function saveInlineEdit() {
   }
 }
 
+// R3 P4-05：巡检代次+路径快照守卫——切目录后旧巡检结果
+// 不得回填新目录界面
+let auditGen = 0;
 async function runAuditOrSearch(opts: { switchToAuditTab?: boolean; queryOverride?: string } = {}) {
   if (!props.port || !props.outputPath || auditing.value) return;
   const q = opts.queryOverride !== undefined ? opts.queryOverride.trim() : searchQuery.value.trim();
+  const gen = ++auditGen;
+  const pathSnap = props.outputPath;
   auditing.value = true;
   try {
-    const res = await fetchChaptersAudit(props.port, props.outputPath, q || undefined);
+    const res = await fetchChaptersAudit(props.port, pathSnap, q || undefined);
+    if (gen !== auditGen || pathSnap !== props.outputPath) return;
     auditSummary.value = res.summary;
     const map = new Map<number, ChapterAuditItem>();
     for (const item of res.items) {
@@ -572,8 +619,9 @@ watch(
           {{ chapters.length ? '当前筛选下无章节' : '等待首批章节产出…' }}
         </div>
         <div v-else class="wb-chapter-list">
+          <!-- 列表项在下方渲染；窗口外章节用「加载更多」展开 -->
           <button
-            v-for="ch in filteredChapters"
+            v-for="ch in visibleChapters"
             :key="ch.chapter_num"
             type="button"
             class="wb-chapter-item"
@@ -611,6 +659,14 @@ watch(
               {{ auditItemsByNum.get(ch.chapter_num)?.findings[0]?.message }}
             </div>
           </button>
+          <button
+            v-if="listLimit < filteredChapters.length"
+            type="button"
+            class="wb-chapter-item wb-load-more"
+            @click="listLimit += WB_LIST_WINDOW"
+          >
+            加载更多（剩余 {{ filteredChapters.length - listLimit }} 章）
+          </button>
         </div>
       </aside>
 
@@ -638,7 +694,7 @@ watch(
           请从左侧书目选择一章，展开句级批注或内联精修
         </div>
         <div
-          v-else-if="!currentDiff.refactored_text && centerMode !== 'edit'"
+          v-else-if="!currentDiff.has_refactored && centerMode !== 'edit'"
           class="wb-empty wb-center-empty tabular"
         >
           本章尚未完成重构，正在等待流水线批次产出（原文共

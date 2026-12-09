@@ -23,6 +23,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 
 from routes import state
 from utils.appdir import ensure_data_dir
+from utils.errors import raise_internal_error
 from utils.atomic import atomic_write_json
 from utils.progress_io import is_completed
 from utils.redact import redact
@@ -34,7 +35,7 @@ MAX_ENTRIES = 50
 _TRIM_CHARS = 200
 # 进程内串行化 runs.json 的读-改-写：record_progress（流水线线程）与
 # history_forget/clear（用户点按钮）可能并发，无锁时后写者整份覆盖前写者。
-_REGISTRY_LOCK = threading.Lock()
+_REGISTRY_LOCK = threading.RLock()
 
 
 def _registry_path() -> Path:
@@ -45,33 +46,60 @@ def _load() -> dict:
     p = _registry_path()
     if not p.exists():
         return {"entries": {}}
+    # R3 P3-07：区分失败类型——OSError（杀软占用/与 atomic replace
+    # 撞车的瞬时 PermissionError 等）绝不返回空表：写者（upsert 在锁内
+    # _load 后整份写回）拿到空表会把全部历史一次清空，这正是
+    # progress 侧已根治的故障模式。上抛让调用方响亮失败；
+    # 只有内容损坏（JSON 解码/编码错误）才走「备份 + 重置」。
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
-            # 历史一次性清洗：修复前落盘的 config_drift / last_error 里可能已有明文
-            # 密钥，那些字节删不掉也没法回填，只能在读侧兜底，保证界面与响应不还原样输出。
-            for e in data["entries"].values():
-                if not isinstance(e, dict):
-                    continue
-                for k in ("config_drift", "last_error"):
-                    if k in e:
-                        e[k] = redact(e[k])
-            return data
-    except Exception as e:
-        # 与 progress.json 同一口径：读失败不静默清空，先把坏文件留 .bak，
-        # 避免一次半截写入/杀软扫盘就丢掉全部历史且无可恢复副本。
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
+        raise
+    except UnicodeDecodeError:
+        raw = None
+    data = None
+    parse_error: Exception | None = None
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            parse_error = e
+    else:
+        parse_error = UnicodeDecodeError("utf-8", b"", 0, 1, "文件非 UTF-8")
+    if parse_error is not None:
         try:
             import shutil
             shutil.copy2(p, p.with_suffix(".json.bak"))
-        except OSError:
-            pass
-        logger.warning(f"[history] runs.json 无法解析，已备份为 .bak 后重置：{e}")
+        except OSError as bak_e:
+            logger.debug(f"[history] runs.json 备份失败（忽略）: {bak_e}")  # 审计 L1
+        logger.warning(f"[history] runs.json 无法解析，已备份为 .bak 后重置：{parse_error}")
+        return {"entries": {}}
+    if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+        # 历史一次性清洗：修复前落盘的 config_drift / last_error 里可能已有明文
+        # 密钥，那些字节删不掉也没法回填，只能在读侧兜底，保证界面与响应不还原样输出。
+        for entry in data["entries"].values():
+            if not isinstance(entry, dict):
+                continue
+            for k in ("config_drift", "last_error"):
+                if k in entry:
+                    entry[k] = redact(entry[k])
+        return data
     return {"entries": {}}
 
 
+def _load_locked() -> dict:
+    """持注册表锁读（R3 P3-07）：列表/导出等锁外调用方统一走这里，
+    避免与持锁写者并发读到半程替换的文件。锁为 RLock，upsert
+    等已持锁路径直接调 _load 不受影响。"""
+    with _REGISTRY_LOCK:
+        return _load()
+
+
 def _norm(path: str) -> str:
+    # R3 P3-05：与 ProjectDB 连接池同口径 resolve 规范化，
+    # 避免同一目录经链接/别名路径在注册表里分裂成两条。
     try:
-        return os.path.normcase(os.path.abspath(path))
+        return os.path.normcase(str(Path(path).resolve()))
     except Exception:
         return path or ""
 
@@ -154,7 +182,7 @@ def _write_registry(reg: dict) -> None:
 async def history_list(limit: int = Query(30)):
     """任务历史列表（最近优先）。额外标注当前正在跑的那条。"""
     # #4：runs.json 读取移出事件循环。
-    reg = await asyncio.to_thread(_load)
+    reg = await asyncio.to_thread(_load_locked)
     items = list(reg["entries"].values())
     items.sort(key=lambda e: e.get("updated_at", ""), reverse=True)
     cur = _norm(state.current_output_path or "")
@@ -189,7 +217,8 @@ async def history_forget(payload: dict = Body(...)):
     try:
         await asyncio.to_thread(_forget_locked, _norm(output_path))
     except Exception as e:
-        raise HTTPException(500, f"写入失败：{e}")
+        # 审计 M7：500 不回传内部异常文本，统一走脱敏出口（详情入日志）
+        raise raise_internal_error(e, "写入失败，详情请查看后端日志", "history_forget")
     return {"status": "forgotten"}
 
 
@@ -199,13 +228,13 @@ async def history_clear():
     try:
         await asyncio.to_thread(_clear_locked)
     except Exception as e:
-        raise HTTPException(500, f"清空失败：{e}")
+        raise raise_internal_error(e, "清空失败，详情请查看后端日志", "history_clear")
     return {"status": "cleared"}
 
 
 def export_history() -> dict:
     """导出全量历史注册表（纯同步，供线程池调用）。条目落库时已脱敏。"""
-    reg = _load()
+    reg = _load_locked()
     entries = sorted(
         reg["entries"].values(),
         key=lambda e: e.get("updated_at", ""),

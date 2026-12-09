@@ -153,7 +153,13 @@ describe('现代东方书卷工坊视觉令牌与组件接线守卫', () => {
       'QualityModal',
       'ChapterReviewWorkbench',
     ]) {
-      expect(appRaw, `缺少 ${comp} 导入`).toContain(`import ${comp} from`);
+      // R2-16：重型组件改 defineAsyncComponent 懒加载，接线守卫
+      // 接受静态 import 或异步 import 两种形态
+      const wired =
+        appRaw.includes(`import ${comp} from`) ||
+        appRaw.includes(`const ${comp} = defineAsyncComponent(`) ||
+        appRaw.includes(`const ${comp} = asyncComp(`);
+      expect(wired, `缺少 ${comp} 接线`).toBe(true);
     }
     expect(appRaw).toContain('☀ 宣纸');
     expect(appRaw).toContain('☾ 墨砚');

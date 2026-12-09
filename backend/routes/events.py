@@ -15,6 +15,9 @@ HEARTBEAT_SEC = 15.0
 POLL_SEC = 0.25
 # 无 run 时的最长挂起时长（安全阀，正常不会触发；客户端断开走 GeneratorExit）
 MAX_WAIT_SEC = 6 * 3600.0
+# 每 run 订阅上限（R3 P3-18）：此前无上限，多窗口/异常客户端可
+# 无限累积 maxsize=1000 的队列。8 足够覆盖正常多窗口场景。
+MAX_SUBSCRIBERS_PER_RUN = 8
 # 重放缓冲：/api/start 里 create_task 后微秒级就会 emit("run_start")，而 SSE
 # 生成器最多要 POLL_SEC 才发现新 run_id —— 没有重放缓冲，run_start 是**必然**丢失的。
 #
@@ -116,6 +119,11 @@ async def _event_stream(run_id: str | None = None):
                     q.get_nowait()
                 except asyncio.QueueEmpty:
                     break
+            if len(_subscribers.get(bound, [])) >= MAX_SUBSCRIBERS_PER_RUN:
+                yield _fmt("error", {"kind": "too_many_subscribers",
+                                     "code": "too_many_subscribers",
+                                     "message": "同一 run 的事件订阅数已达上限"})
+                return
             _subscribers.setdefault(bound, []).append(q)
             try:
                 yield _fmt("run_id", {"run_id": bound})

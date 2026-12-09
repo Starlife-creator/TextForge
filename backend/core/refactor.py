@@ -1,4 +1,4 @@
-import asyncio, re, logging, html, hashlib, json
+import asyncio, logging, html, hashlib, json
 from collections import deque
 from pathlib import Path
 from utils.atomic import atomic_write_text
@@ -31,13 +31,17 @@ from utils.progress_io import (
 
 logger = logging.getLogger("textforge")
 
-# 跨批连续性上下文的稳定标记（mock/测试据此判断提示词是否带上了上一批结尾）。
-# 片段长度按 **token** 裁剪，预算同一来源：core.budget.continuity_token_allowance
-CONTINUITY_MARK = "【上一批结尾（仅用于衔接）】"
-# 前情摘要：补「事实/人物状态一致」，与结尾片段补「文风衔接」互补。
-STORY_MEMO_MARK = "【前情摘要（仅用于保持事实一致）】"
-# #5 人物/伏笔档案：项目级持久条目，仅用于称谓/状态/伏笔连续性，不占正文预算外篇幅。
-CANON_MARK = "【人物伏笔档案（仅用于一致性参照）】"
+# R2 §3.2 拆分：标记常量与连续性/提示词函数已迁至
+# core.refactor_context / core.refactor_prompts，此处再导出，
+# 保持既有 import 路径（tests/regression_test）不变。
+from core.refactor_context import (  # noqa: F401
+    CANON_MARK, CONTINUITY_MARK, STORY_MEMO_MARK,
+    _compact_story_memo, _continuity_for_batch, _read_optional,
+    _shrink, _story_memo_for_batch, _tail_for_prompt,
+)
+from core.refactor_prompts import (  # noqa: F401
+    _break_feedback, _build_refactor_prompt, _render_gate_rules,
+)
 
 # 自动重写只兜「结构性硬伤」：每批最多一次，整轮有上限，避免坏模型无限烧钱。
 AUTO_REWRITE_MAX_PER_RUN = 3
@@ -62,6 +66,12 @@ class ChapterBreakMissingError(RetryableBusinessError):
     pass
 
 async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_batch_ready=None):
+    # R2-10 防线：阶段名不认识（旧文件未经迁移直达此处）时响亮失败，
+    # 不带着 phase_index=-1 的错误续跑决策往下跑
+    if state.phase_index(progress.get("current_phase")) < 0:
+        raise RetryableBusinessError(
+            f"未知阶段名 current_phase={progress.get('current_phase')!r}，"
+            "请先经 progress 迁移（migrate_progress）归一后再续跑")
     output_path = Path(req.output_path)
     recon_dir = output_path / "02_workspace/reconstructed"
     recon_dir.mkdir(parents=True, exist_ok=True)
@@ -118,11 +128,19 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
         # 这正是本地小模型/小显存（LM Studio OOM、8448 窗口）下最主要的可用性保障：
         # 配置填错（或模型比预期弱）时，代价应当是「批次更多、更慢」，而不是「报错、跑不完」。
         queue = deque(b for b in completed_batches if b['status'] != 'phase3_done')
+        # R2 未编号项：续跑时明确记录哪些批次将重跑、哪些已跳过，
+        # 原先日志里看不出重跑范围，排障只能翻 progress.json
+        _skipped = [b['batch_id'] for b in completed_batches
+                    if b['status'] == 'phase3_done']
+        if _skipped or queue:
+            logger.info(
+                f"[phase3] 本轮待跑批次: {[b['batch_id'] for b in queue]}；"
+                f"跳过已完成: {_skipped}")
         while queue:
             if state.stop_requested: raise asyncio.CancelledError()
-            await _wait_pause()
+            await state.wait_pause()
 
-            wave = []
+            wave: list = []
             while queue and len(wave) < max_conc:
                 batch = queue.popleft()
                 if batch['status'] == 'phase3_done':
@@ -155,13 +173,14 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 for batch in wave
             ], return_exceptions=True)
 
+            wave_succeeded: list = []
             for batch, result in zip(wave, results, strict=False):
                 kind = classify_batch_result(result)
                 if kind == "overflow":
                     # 第 2 层：上下文超限 → 对半拆批重跑
                     parts = _split_batch_in_progress(
                         progress, batch, reason="overflow",
-                        detail=(f"模型上限 {result.available} token" if result.available
+                        detail=(f"模型上限 {getattr(result, 'available', None)} token" if getattr(result, "available", None)
                                 else "超出模型上下文窗口"),
                         run_id=run_id)
                     await _save_progress(progress, progress_path)
@@ -169,7 +188,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                         # 只含 1 章（或 1 个不可拆的虚拟组）仍超限：给出可执行的建议
                         raise RuntimeError(
                             f"单章仍超出模型上下文：批次 {batch['batch_id']} 章节={batch['chapter_ids']}，"
-                            + (f"模型上限约 {result.available} token。" if result.available
+                            + (f"模型上限约 {getattr(result, 'available', None)} token。" if getattr(result, "available", None)
                                else "模型上下文不足。")
                             + "请调大模型上下文长度，或在导入时把该章拆成更小的文件。") from result
                     queue.extendleft(reversed(parts))
@@ -187,7 +206,9 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 if kind == "raise":
                     raise result
 
+                assert not isinstance(result, BaseException)  # kinds above consumed all exception results
                 output_files, batch_issues = result
+                wave_succeeded.append((batch, output_files))
                 logger.info(f"[phase3] batch {batch['batch_id']} 完成 文件={output_files}"
                             + (f" 遗留质检问题={len(batch_issues)}" if batch_issues else ""))
                 sse_emit("batch_done", {"batch_id": batch['batch_id'],
@@ -210,7 +231,17 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 # 逐章验收门：开启时每个批次重构稿产出后暂停，等待用户验收再继续
                 if gates.get("require_chapter_accept"):
                     await _wait_batch_accept(progress, progress_path, batch, output_path, run_id)
+                # R2-07：逐批落盘。同波后排批次 raise 穿透时，本批的
+                # phase3_done/batch_usage/batch_qc 已在盘上，续跑不再
+                # 整批重跑重复计费（原先 _save_progress 只在整波处理
+                # 完后执行，波内一败全波已完成批次不落盘）。
+                await _save_progress(progress, progress_path)
 
+            # 审计 H3：本波 canon 档案单点合并（load→apply→save 只做一次）
+            _merge_wave_canon(output_path, wave_succeeded)
+            # P1-1：本波新人物/伏笔/回收的 LLM 自动抽取（失败不影响交付）
+            await _extract_wave_canon(req, output_path, wave_succeeded, run_id,
+                                      progress=progress)
             await _save_progress(progress, progress_path)
             # 铁律8：波次间保持间隔，避免连续请求触发云端限流（间隔可配置，缺省 2s）
             if queue:
@@ -380,6 +411,26 @@ async def regen_single_chapter(req, output_path, chapter_id):
         committed["fresh"] = fresh_qc
         disk.setdefault("chapter_qc_overrides", {})[str(chapter_id)] = fresh_qc
         disk.setdefault("chapter_reviews", {})[str(chapter_id)] = {"status": "pending"}
+        # R3 P1-02：单章重生成的 LLM 消耗此前完全不入账——call_with_retry
+        # 返回的 usage 被直接丢弃，账本/预估/报表都查不到这笔钱（用户在
+        # 验收环节反复驳回重写时尤其失真）。与 _commit_qc 同一次合并写
+        # 并入磁盘 progress：总量 + stage_usage["regen"] 单列，沿用
+        # merge_progress_write「不拿旧快照盖盘」的纪律。
+        if isinstance(usage, dict) and usage:
+            acc = disk.setdefault(
+                "usage", {"prompt_tokens": 0, "completion_tokens": 0,
+                          "estimated": False})
+            sacc = disk.setdefault("stage_usage", {}).setdefault(
+                "regen", {"prompt_tokens": 0, "completion_tokens": 0})
+            for key in ("prompt_tokens", "completion_tokens"):
+                try:
+                    delta = int(usage.get(key, 0) or 0)
+                except (TypeError, ValueError):
+                    delta = 0
+                acc[key] = int(acc.get(key, 0) or 0) + delta
+                sacc[key] = int(sacc.get(key, 0) or 0) + delta
+            if usage.get("estimated"):
+                acc["estimated"] = True
 
     try:
         async with state.progress_lock:
@@ -447,148 +498,6 @@ def classify_batch_result(result) -> str:
     return "done"
 
 
-def _read_optional(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-
-
-def _shrink(text: str, token_limit: int, *, keep: str) -> str:
-    """按 **token** 估算把文本收缩到预算内。keep 决定保留哪一头：
-
-    - `"tail"`：保留结尾（上一批结尾片段 —— 衔接要的是最后几段）
-    - `"head"`：保留开头（前情摘要 —— 摘要与人物状态排在前面）
-    中文约 1 字 ≈ 1 token，所以第一轮基本就到位；每轮至少前进 1 字，保证收敛。
-    """
-    cut = text
-    while len(cut) > 1 and estimate_tokens(cut) > token_limit:
-        over = max(1, estimate_tokens(cut) - token_limit)
-        step = min(len(cut) - 1, over)
-        cut = cut[step:] if keep == "tail" else cut[: len(cut) - step]
-    return cut
-
-
-def _tail_for_prompt(text: str, token_limit: int) -> str:
-    """取结尾片段，按 **token** 裁剪。
-
-    预算（`continuity_token_allowance`）本来就是按 token 留的，两边必须同一口径：
-    旧实现按 600 **字符**裁，8000 窗口只预留 320 token，注入的片段能超出预留近一倍，
-    最坏把请求顶过模型窗口，白跑一次拆批（一次失败调用在本地模型上就是几分钟）。
-    """
-    text = (text or "").strip()
-    if not text or token_limit <= 2:
-        return ""
-    if estimate_tokens(text) <= token_limit:
-        return text          # 整段都装得下，不加「……」+ 前缀，那是截断过的标记
-    tail = _shrink(text, token_limit - 2, keep="tail")   # 给前缀「……」留余量
-    if not tail:
-        return ""
-    # 只在开头这段里找第一个句末标点；若切完剩不下多少内容，就保留完整尾巴。
-    for pos in range(min(80, len(tail))):
-        if tail[pos] in "。！？\n":
-            if len(tail) - pos - 1 >= 40:
-                tail = tail[pos + 1:]
-            break
-    return "……" + tail.strip()
-
-
-def _continuity_for_batch(output_path, progress, batch, *, token_limit: int) -> str:
-    """取当前批次之前最近一章的结尾，用于衔接称谓、语气与未回收伏笔。
-
-    优先读该章的**重构稿**（文风最连续）；并发时同波次前批可能还没写完，
-    自动退回该章**原文**，仍为空才继续向前找，避免跳过衔接。
-    token_limit 由调用方按 `continuity_token_allowance(req.context_window)` 传入 ——
-    必须与请求里预留的那个数是同一个来源。
-    """
-    chapters = progress.get("chapters") or []
-    ids = [str(c.get("id")) for c in chapters]
-    try:
-        start = ids.index(str(batch["chapter_ids"][0]))
-    except (KeyError, ValueError, IndexError):
-        return ""
-    for i in range(start - 1, -1, -1):
-        ch = chapters[i]
-        if ch.get("is_empty"):
-            continue
-        cid = str(ch.get("id"))
-        split_file = ch.get("split_file") or f"02_workspace/split/{cid}.txt"
-        text = _read_optional(output_path / "02_workspace/reconstructed" / f"chapter_{cid}.txt")
-        if not text.strip():
-            text = _read_optional(output_path / split_file)
-        tail = _tail_for_prompt(text, token_limit)
-        if tail:
-            return tail
-    return ""
-
-
-_JSON_BLOCK_RE = re.compile(r"```(?:json)?[\s\S]*?```", re.IGNORECASE)
-
-
-def _compact_story_memo(text: str, token_limit: int) -> str:
-    """把上一批诊断压成「剧情 + 人物状态」两段，去掉 JSON 与断层建议。
-
-    断层建议只针对上一批，本批不应再照着改；保留会误导模型重复修已经修过的地方。
-    """
-    text = (text or "").strip()
-    if not text:
-        return ""
-    text = _JSON_BLOCK_RE.sub("", text).strip()
-    text = re.split(r"【结构化诊断", text, maxsplit=1)[0].strip()
-
-    summary = ""
-    state = ""
-    m = re.search(r"章节摘要[\s\S]*?(?=\n\s*\d[.、]\s*|\n\s*人物状态|$)", text)
-    if m:
-        summary = m.group(0).strip()
-    m = re.search(r"人物状态[\s\S]*?(?=\n\s*\d[.、]\s*|\n\s*断层诊断|$)", text)
-    if m:
-        state = m.group(0).strip()
-    merged = "\n".join(x for x in (summary, state) if x) or text
-    merged = re.sub(r"\n{3,}", "\n\n", merged).strip()
-    # 裁剪口径与 continuity 一致：按 token 估算收，而不是按字符数硬切
-    # （调用方传进来的就是 story_memo_token_allowance 的预留值）。摘要在前，保留**开头**。
-    if estimate_tokens(merged) <= token_limit:
-        return merged
-    return _shrink(merged, max(1, token_limit - 1), keep="head").rstrip() + "……"
-
-
-def _story_memo_for_batch(output_path, progress, batch, token_limit: int = 500) -> str:
-    """取最近一个与当前批次无章节重叠的已诊断批次的摘要。"""
-    batches = progress.get("batches") or []
-    current = {str(c) for c in (batch.get("chapter_ids") or [])}
-    if not current or not batches:
-        return ""
-    idx = next(
-        (i for i, b in enumerate(batches) if b.get("batch_id") == batch.get("batch_id")),
-        None,
-    )
-    if idx is None:
-        # 单章重生成只传 chapter_ids，没有 batch_id：按章节归属定位
-        idx = next(
-            (i for i, b in enumerate(batches)
-             if current & {str(c) for c in (b.get("chapter_ids") or [])}),
-            None,
-        )
-    if idx is None:
-        return ""
-    output_path = Path(output_path)
-    for prev in reversed(batches[:idx]):
-        if current & {str(c) for c in (prev.get("chapter_ids") or [])}:
-            continue
-        sid = prev.get("batch_id")
-        if sid is None:
-            continue
-        try:
-            text = _read_optional(output_path / f"01_summaries/batch_{int(sid):02d}.txt")
-        except (TypeError, ValueError):
-            continue
-        memo = _compact_story_memo(text, token_limit)
-        if memo:
-            return memo
-    return ""
-
-
 def _assess_batch(req, progress, output_path, batch, chapter_texts) -> list[dict]:
     return assess_batch_texts(
         chapters=progress.get("chapters") or [],
@@ -652,7 +561,10 @@ async def _request_refactor_text(client, req, output_path, blueprint_text,
     chapter_meta = [progress['chapters'][_find_idx(progress['chapters'], cid)] for cid in chapter_ids]
     keywords = tuple(list(getattr(req, "name_map", {}) or {}) + [
         str(c.get("title") or c.get("filename") or "") for c in chapter_meta])
-    canon_context = build_canon_context(load_canon(output_path), keywords=keywords)
+    _nums = [int(str(cid).split("_")[0]) for cid in chapter_ids if str(cid).split("_")[0].isdigit()]
+    canon_context = build_canon_context(
+        load_canon(output_path), keywords=keywords,
+        current_chapter=max(_nums) if _nums else None)
     prompt = _build_refactor_prompt(
         req.refactor_mode,
         blueprint_text, req.author_style, batch_content,
@@ -733,6 +645,8 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
         client, req, output_path, blueprint_text, progress, batch, run_id, ep,
         continuity=continuity)
     _accum_usage(progress, usage)
+    _batch_tokens = [int((usage or {}).get('prompt_tokens', 0) or 0),
+                     int((usage or {}).get('completion_tokens', 0) or 0)]
     issues = _assess_batch(req, progress, output_path, batch, chapter_texts)
 
     gates = getattr(req, "refactor_gates", {}) or {}
@@ -751,6 +665,8 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
                 client, req, output_path, blueprint_text, progress, batch, run_id, ep,
                 continuity=continuity, feedback=_quality_feedback(issues, len(batch['chapter_ids'])))
             _accum_usage(progress, usage2)
+            _batch_tokens[0] += int((usage2 or {}).get('prompt_tokens', 0) or 0)
+            _batch_tokens[1] += int((usage2 or {}).get('completion_tokens', 0) or 0)
             issues2 = _assess_batch(req, progress, output_path, batch, rewritten)
             keep_rewrite = _issue_weight(issues2) <= _issue_weight(issues)
             if keep_rewrite:
@@ -768,20 +684,131 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
                 "batch_id": batch.get('batch_id'), "error": str(e)[:200], "kept": "original",
             })
 
+    # P2-1：去 AI 味工序（可选，默认关）。保真校验不过/调用失败保留原文。
+    _polish_level = getattr(req, "polish_level", "off")
+    if _polish_level and _polish_level != "off":
+        try:
+            from core.polish import polish_chapter_texts
+            _names = tuple((getattr(req, "name_map", {}) or {}).keys())
+            polished, usage3 = await polish_chapter_texts(
+                client, req, ep, chapter_texts, run_id,
+                level=_polish_level, names=_names)
+            if polished is not None:
+                chapter_texts = polished
+                if usage3:
+                    _accum_usage(progress, usage3)
+                    _batch_tokens[0] += int(usage3.get('prompt_tokens', 0) or 0)
+                    _batch_tokens[1] += int(usage3.get('completion_tokens', 0) or 0)
+                progress.setdefault('polish_log', []).append(
+                    {"batch_id": batch.get('batch_id'), "level": _polish_level,
+                     "kept": "polished"})
+            else:
+                progress.setdefault('polish_log', []).append(
+                    {"batch_id": batch.get('batch_id'), "level": _polish_level,
+                     "kept": "original"})
+        except Exception as e:
+            logger.warning(f"[phase3] 去味工序异常（保留原文）: {e}")
+
+    # P1-3：逐批记账，供事后成本账本（core/cost_ledger）呈现
+    # R3 P1-12：累加写而非覆盖——本批若因硬门抛错重跑，第一跑的消耗
+    # 已进 usage 总量，覆盖写会让差额无声沉入账本 other 桶。
+    _bu = progress.setdefault('batch_usage', {})
+    _prev = _bu.get(str(batch.get('batch_id'))) or {}
+    _bu[str(batch.get('batch_id'))] = {
+        "prompt_tokens": int(_prev.get("prompt_tokens", 0) or 0) + _batch_tokens[0],
+        "completion_tokens": int(_prev.get("completion_tokens", 0) or 0) + _batch_tokens[1]}
+
+    # R2-08 硬门：空章/缺章是 BAD 级硬伤，但 qc_block_export 默认关，
+    # 原先这类批次照样标 phase3_done、一路进最终成品（真实事故：
+    # 导出成品含空章）。落盘前拦截——最终文本为空白的章、或质检报
+    # missing_chapter 的章存在时，不落盘、不标 done，抛可恢复错误，
+    # 续跑重跑本批。注意直接查最终文本（去味工序在质检后改文本）。
+    empty_ids = [cid for cid, t in chapter_texts.items() if not (t or "").strip()]
+    missing_ids = [i.get("chapter_id") for i in issues
+                   if i.get("code") == "missing_chapter"
+                   and i.get("severity") == "bad"]
+    if empty_ids or missing_ids:
+        raise RetryableBusinessError(
+            f"批次 {batch.get('batch_id')} 含空章/缺章"
+            f"（空章: {empty_ids or '无'}；缺章: {missing_ids or '无'}），"
+            "已拦截交付，续跑将重跑本批")
+
     output_files = _persist_batch_outputs(req, output_path, recon_dir, progress, batch, chapter_texts)
     progress.setdefault('batch_qc', {})[str(batch.get('batch_id'))] = issues[:MAX_BATCH_QC_ISSUES]
 
-    # #5：定稿后增量更新人物/伏笔档案；失败不影响批次交付（LLM 深度抽取属后续范围）。
+    # 审计 H3：canon 档案不在并发批次内各自 load→apply→save（后写覆盖
+    # 先写、且正确性靠「同步代码段不被打断」的隐含假设）。改由波次
+    # 结束后 _merge_wave_canon 单点合并，见该函数。
+    return output_files, issues
+
+
+def _merge_wave_canon(output_path, succeeded: list) -> None:
+    """波次单点合并 canon（审计 H3）：一波全部批次完成后统一执行一次
+    load → 逐批 apply → save，而不是每批在并发任务里各做一轮
+    load→apply→save。succeeded 为 [(batch, output_files), ...]，
+    章节文本从已落盘的重构稿读回。失败只记日志，不影响批次交付。"""
+    if not succeeded:
+        return
     try:
         from core.canon import load_canon, apply_batch, save_canon
         canon = load_canon(output_path)
-        for cid, text in chapter_texts.items():
-            apply_batch(canon, str(cid), text)
+        for _batch, output_files in succeeded:
+            for rel in output_files:
+                p = output_path / rel
+                try:
+                    text = p.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                cid = p.stem.removeprefix("chapter_")
+                apply_batch(canon, cid, text)
         save_canon(output_path, canon)
     except Exception as e:
-        logger.warning(f"[phase3] 人物/伏笔档案增量更新失败（忽略）: {e}")
+        logger.warning(f"[phase3] 人物/伏笔档案波次合并失败（忽略）: {e}")
 
-    return output_files, issues
+
+async def _extract_wave_canon(req, output_path, succeeded: list, run_id,
+                              *, progress: dict | None = None) -> None:
+    """P1-1：波次结束后用 LLM 抽取本波新人物/新伏笔/状态变化/伏笔回收，
+    并入 canon 台账。受 refactor_gates.canon_auto_extract 控制（默认开）；
+    抽取或并入失败只记日志，绝不影响批次交付。
+
+    R2-04：抽取调用的 usage 回传后在此入账（stage=canon），不再缺账。
+    """
+    if not succeeded:
+        return
+    gates = getattr(req, "refactor_gates", {}) or {}
+    if not gates.get("canon_auto_extract", True):
+        return
+    try:
+        from core.canon import (load_canon, save_canon,
+                                extract_canon_updates, apply_canon_extract)
+        chapter_texts: dict[str, str] = {}
+        last_cid = None
+        for _batch, output_files in succeeded:
+            for rel in output_files:
+                p = output_path / rel
+                try:
+                    chapter_texts[p.stem.removeprefix("chapter_")] = \
+                        p.read_text(encoding="utf-8")
+                    last_cid = p.stem.removeprefix("chapter_")
+                except OSError:
+                    continue
+        if not chapter_texts or last_cid is None:
+            return
+        canon = load_canon(output_path)
+        extract, canon_usage = await extract_canon_updates(
+            req, chapter_texts, canon, run_id=run_id, emit=sse_emit)
+        if progress is not None and canon_usage:
+            from core.splitter import _accum_usage
+            _accum_usage(progress, canon_usage, stage="canon")
+        if not extract:
+            return
+        stats = apply_canon_extract(canon, extract, last_cid)
+        if any(stats.values()):
+            save_canon(output_path, canon)
+            logger.info(f"[phase3] canon 自动抽取并入：{stats}")
+    except Exception as e:
+        logger.warning(f"[phase3] canon 自动抽取失败（忽略）: {e}")
 
 def _find_idx(chapters, cid):
     for i, c in enumerate(chapters):
@@ -819,238 +846,6 @@ def _split_refactored_by_chapters(text: str, chapter_ids: list) -> dict:
         raise ChapterBreakMissingError(
             f"重构输出中以下章节为空：{blanks}。空章不应进入成品，请重试。")
     return {cid: aligned[i] for i, cid in enumerate(chapter_ids)}
-
-def _break_feedback(n_chapters: int):
-    """生成 on_retry 钩子：把「分隔符数量不符」的具体错因写回下一次请求。
-
-    没有它时重试是完全相同的 prompt，模型不知道自己多了 2 个分隔符，
-    只能碰运气 —— 同一批 22:31 蒙对、22:55 又错，10 分钟白跑。
-    """
-    need = max(0, n_chapters - 1)
-
-    def hook(payload: dict, exc: Exception) -> None:
-        got = None
-        m = re.search(r"实际\s*(\d+)\s*个", str(exc))
-        if m:
-            got = int(m.group(1))
-        if got is None:
-            tail = (f"上一次输出不符合格式要求：{str(exc)[:200]}\n"
-                    f"本批共 {n_chapters} 章，请只输出 {need} 个 ===CHAPTER_BREAK===。")
-        else:
-            delta = need - got
-            direction = "删除多余的" if delta < 0 else "补上缺少的"
-            tail = (f"你上一次的输出**不合格**：本批共 {n_chapters} 章，只需要 {need} 个 "
-                    f"`===CHAPTER_BREAK===`，你却输出了 {got} 个（多了 {-delta} 个）。\n"
-                    f"请重新完整输出一遍：{direction} {abs(delta)} 个分隔符；\n"
-                    f"特别注意原文里的「第N章」标题要**原样保留在正文里**，"
-                    f"不要额外用 ===CHAPTER_BREAK=== 重复标注。\n"
-                    f"除正文外不要输出任何其它内容。")
-        payload.setdefault("messages", []).append({"role": "user", "content": tail})
-        # 纠错轮稍微降一点温度，避免又陷入同一种错误模式
-        if "temperature" in payload:
-            payload["temperature"] = max(0.0, min(payload["temperature"], 0.5))
-        logger.info(f"[phase3] 注入分隔符纠正提示：{tail.splitlines()[0][:120]}")
-
-    return hook
-
-
-def _build_refactor_prompt(mode, blueprint, author_style, batch_content, *,
-                           forbidden_canon=(), name_map=None, fix_list=(), gates=None,
-                           n_chapters=1, continuity="", story_memo="", canon_context=""):
-    """按重构档位选择提示词。缺省/未知 mode 一律回退 full_rewrite（原行为）。
-    档位提示词构建后，若启用了任何「保护门」(lock_names/lock_plot/inject_forbidden)，
-    追加一段强制规则；全关时完全不加，旧行为不变。
-
-    n_chapters：本批实际章数，必须传真实值 —— 分隔条数契约（_common_tail）依赖它。
-    continuity：上一批结尾片段，只用于跨批文风衔接。
-    story_memo：上一批诊断摘要，只用于人物状态与已知事实的一致性。
-    canon_context：#5 人物/伏笔档案条目，只用于称谓/状态/伏笔连续性。
-    """
-    n_chapters = max(1, int(n_chapters or 1))
-    mode = mode or "full_rewrite"
-    blocks = []
-    if story_memo:
-        blocks.append(
-            f"{STORY_MEMO_MARK}\n{story_memo}\n\n"
-            "【事实一致性要求】以上摘要只用于保持人物状态、称谓与已知事实一致；"
-            "不要照抄、不要复述、不要把它当作待处理正文。\n"
-        )
-    if canon_context:
-        blocks.append(
-            f"{CANON_MARK}\n{canon_context}\n\n"
-            "【档案一致性要求】以上档案只用于保持人物称谓、状态与伏笔连续；"
-            "不要照抄、不要复述，也不要剧透未回收伏笔的安排。\n"
-        )
-    if continuity:
-        blocks.append(
-            f"{CONTINUITY_MARK}\n{continuity}\n\n"
-            "【衔接要求】以上内容只用于保持称谓、语气和未回收伏笔的连续；"
-            "不要复述、不要续写、不要把它当作待处理正文。\n"
-        )
-    carryover_block = ("\n".join(blocks) + "\n") if blocks else ""
-    if mode == "fidelity":
-        prompt = _prompt_fidelity(blueprint, author_style, batch_content, forbidden_canon,
-                                  gates, n_chapters, carryover_block)
-    elif mode == "fix_gaps":
-        prompt = _prompt_fix_gaps(blueprint, author_style, batch_content, forbidden_canon,
-                                  fix_list, gates, n_chapters, carryover_block)
-    elif mode == "reskin":
-        prompt = _prompt_reskin(blueprint, author_style, batch_content, name_map,
-                                n_chapters, carryover_block)
-    else:
-        prompt = _prompt_full_rewrite(blueprint, author_style, batch_content,
-                                      n_chapters, carryover_block)
-    gate_block = _render_gate_rules(gates, forbidden_canon)
-    if gate_block:
-        prompt += "\n\n【本次已启用的保护门（强制遵守）】\n" + gate_block
-    return prompt
-
-
-def _render_gate_rules(gates, forbidden_canon):
-    """把已开启的提示词级保护门渲染为追加规则段。全关返回空字符串（不改旧行为）。"""
-    gates = gates or {}
-    rules = []
-    if gates.get("lock_names"):
-        rules.append("- 锁定人名、地名与专有名词：一律原样保留，不得改动、替换或省略（确需调整请另用 *改动说明* 标注）。")
-    if gates.get("lock_plot"):
-        rules.append("- 锁定剧情骨架与关键事件顺序：不得增删、重排关键情节，仅优化表述与过渡。")
-    if gates.get("inject_forbidden"):
-        items = [x for x in (forbidden_canon or []) if str(x).strip()]
-        if items:
-            rules.append("- 禁止修改以下内容（原样保留，不得替换/删除/改写）：")
-            rules += [f"  * {x}" for x in items]
-    return "\n".join(rules)
-
-
-# 统一的格式契约：Markdown 保留、标题行保留、===CHAPTER_BREAK=== 分隔、直接输出正文。
-#
-# 分隔条数必须**显式告知**：原文里本来就有「第N章」之类的章节标题，
-# 只说「每章之间分隔」时，模型常常在原标题处也插一个分隔符，
-# 结果 4 章输出成 6 段（见回归用例 test_marker_count_explicit_in_prompt）。
-def _common_tail(n_chapters: int) -> str:
-    if n_chapters <= 1:
-        return """4. 格式保留：严格保留原文的 Markdown 格式标记。保留原标题行。
-5. 本批次只有 1 章：**不要输出 `===CHAPTER_BREAK===`**，整段输出即为该章正文。
-6. 直接输出正文：绝对不要输出任何解释、说明或问候语。"""
-    return f"""4. 格式保留：严格保留原文的 Markdown 格式标记。保留原标题行。
-5. **章节分隔（关键）**：本批次共 **{n_chapters} 章**，因此必须且只能输出 **{n_chapters - 1} 个** `===CHAPTER_BREAK===`，写在相邻两章之间、各占一行。
-   - 原文中已有的「第N章」等章节标题请**原样保留在正文里**，不要用 `===CHAPTER_BREAK===` 代替它，也不要在它前面另加一个。
-   - 多一个或少一个都会导致整批返工，请先在心里数一遍再输出。
-6. 直接输出正文：绝对不要输出任何解释、说明或问候语。"""
-
-
-def _prompt_full_rewrite(blueprint, author_style, batch_content, n_chapters, carryover_block=""):
-    """原「全部重构」极端档：蓝图是方向不是宪法，允许推翻细节、改人名、整段重写。"""
-    return f"""你是一位小说主笔。请严格按照用户提供的【全局设定与重构方向】，对【待处理正文】进行重构优化。
-要求：
-1. 保留剧情骨架：核心剧情、人物基础人设、世界观设定不得篡改。
-2. 修复内部断层：如果本批次章节内部存在逻辑跳跃，请合理补充过渡段落。
-3. 去AI味与优化文笔：用具体动作展示情绪，打破单调句式，让文字富有画面感。
-{_common_tail(n_chapters)}
-【全局设定与重构方向】
-{blueprint}
-
-【作者特殊风格要求】
-{author_style}
-
-{carryover_block}【待处理正文】
-{batch_content}
-"""
-
-
-def _prompt_fidelity(blueprint, author_style, batch_content, forbidden_canon, gates,
-                     n_chapters, carryover_block=""):
-    """保真润色档：锁定人名与事件骨架，仅润色表述，逐句贴近原意。"""
-    forbid = _render_forbidden(forbidden_canon, gates)
-    return f"""你是一位保真度优先的小说润色师。你的任务是在【不改变任何事实的前提下】优化文字。
-
-硬性铁律：
-1. **锁定人名、地名、专有名词与事件顺序**：一律不得改动、替换为其字面，原样保留。
-2. **锁定剧情骨架与逻辑走向**：不得增删情节、不得加入原文没有的关键事件。
-3. {forbid}4. 只做表述润色：优化句式、去重复、提升画面感和节奏，但每句的意思贴近原文。
-{_common_tail(n_chapters)}
-
-【全局设定（仅作一致性参照，不推翻）】
-{blueprint}
-
-【作者特殊风格要求】
-{author_style}
-
-{carryover_block}【待处理正文】
-{batch_content}
-"""
-
-
-def _prompt_fix_gaps(blueprint, author_style, batch_content, forbidden_canon, fix_list,
-                     gates, n_chapters, carryover_block=""):
-    """修断层档：锁定骨架与人名，最小改动补逻辑断层（默认修列出的断层，未列出不动）。"""
-    forbid = _render_forbidden(forbidden_canon, gates)
-    scope = ""
-    if fix_list:
-        scope = "只修复以下勾选的断层；其余内容保持原样、不要顺手改写：\n" + "\n".join(f"- {x}" for x in fix_list) + "\n\n"
-    return f"""你是一位外科式修稿师。原稿主体已可信，你只负责消除指定的逻辑断层。
-
-硬性铁律：
-1. **锁定人名、地名、专有名词与事件顺序**：原样保留，不得改动。
-2. **锁定剧情骨架**：不改动结构，仅在断层处做最小补充或调整。
-3. {forbid}{scope}4. 修断层以「平滑合理」为度：补过渡、消矛盾、接动机，不引入新支线。
-{_common_tail(n_chapters)}
-
-【全局设定（仅作一致性参照，不推翻）】
-{blueprint}
-
-【作者特殊风格要求】
-{author_style}
-
-{carryover_block}【待处理正文】
-{batch_content}
-"""
-
-
-def _prompt_reskin(blueprint, author_style, batch_content, name_map, n_chapters,
-                   carryover_block=""):
-    """换皮档：节拍锁定，按映射表统一替换人名/设定名。"""
-    mapping = _render_name_map(name_map)
-    return f"""你是一位既保留原有节拍、又把作品「换皮」的改写师。原始剧情节拍不变，仅统一更换人设/地名等外皮。
-
-硬性铁律：
-1. **保留原有剧情节拍与事件顺序**：起承转合、关键转折一一对应，不得增删主线。
-2. **按映射表替换名字/设定**：任一见到的旧名一律替换为对应新名，不得遗漏或自造其它。
-3. {mapping}4. 在换皮基础上顺滑文字，但不得改变人物关系与情节逻辑。
-{_common_tail(n_chapters)}
-
-【全局设定（用于理解框架，不推翻；实际命名以上方映射表为准）】
-{blueprint}
-
-【作者特殊风格要求】
-{author_style}
-
-{carryover_block}【待处理正文】
-{batch_content}
-"""
-
-
-def _render_forbidden(forbidden_canon, gates):
-    """生成「禁改清单」注入段；未启用或清单为空则给占位行（保持编号连贯）。"""
-    gates = gates or {}
-    items = list(forbidden_canon or [])
-    if not items:
-        return "名词锁定：尊重原文人名与设定，非必要不修改。\n"
-    lines = ["禁止修改以下内容（原样保留，不得替换/删除/改写）："]
-    lines += [f"   - {x}" for x in items]
-    lines.append("（如原文确需调整，请用 `*改动说明：...*` 单独标注）")
-    return "\n".join(lines) + "\n"
-
-
-def _render_name_map(name_map):
-    """生成 reskin 的映射注入段。"""
-    mapping = name_map or {}
-    if not mapping:
-        return "无指定映射，保留原文人名与设定。\n"
-    lines = ["人物/设定映射表（旧名 → 新名），全文统一替换："]
-    lines += [f"   - {old} → {new}" for old, new in mapping.items()]
-    lines.append("映射表之外的名字原样保留。")
-    return "\n".join(lines) + "\n"
 
 def _iter_output_chapter_ids(progress):
     """返回最终成书的逻辑章 id：空章剔除；虚拟章组折叠到父章（original_id）；去重保序。"""
@@ -1179,7 +974,7 @@ def _run_qc(output_path, progress):
     规则：空章 / 疑似重复（哈希相同）/ 残留机器分隔标记 / 疑似占位未完稿。"""
     output_path = Path(output_path)
     issues = []
-    hashes = {}
+    hashes: dict = {}
     for out_id in _iter_output_chapter_ids(progress):
         recon_file = output_path / "02_workspace/reconstructed" / f"chapter_{out_id}.txt"
         if not recon_file.exists():
@@ -1224,8 +1019,3 @@ async def _wait_qc_confirm(progress, progress_path, run_id):
         absorb_keys=('_qc_force',))
 
 
-async def _wait_pause():
-    """等待用户恢复。心跳由 pipeline_runner._heartbeat_loop 统一负责，此处只轮询。"""
-    while not state.pause_event.is_set():
-        if state.stop_requested: raise asyncio.CancelledError()
-        await asyncio.sleep(1.0)

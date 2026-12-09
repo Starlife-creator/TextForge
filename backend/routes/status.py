@@ -4,7 +4,8 @@ from collections import OrderedDict
 import asyncio, json, logging, os, re, threading
 from core.project_db import DB_FILENAME, get_project_db
 from routes import state
-from utils.progress_io import is_completed, read_progress_cached, ProgressUnreadable
+from utils.progress_io import is_completed, read_progress_cached, ProgressUnreadable, get_db_sync_failure
+from core.cost_ledger import build_cost_ledger
 from utils.redact import redact
 
 router = APIRouter()
@@ -86,6 +87,21 @@ def _read_review_summary_fast(target: Path) -> dict[str, int] | None:
         return None
 
 
+def _db_sync_warning(target: str, progress: dict) -> str | None:
+    """审计 M3 对账：同步失败记录或 DB 校验和分叉时返回提示文案。"""
+    failure = get_db_sync_failure(Path(target) / "progress.json")
+    if failure:
+        return f"项目数据库同步失败（{failure}），章节列表可能不是最新；进度文件本身完好"
+    try:
+        from core.project_db import get_project_db
+        verdict = get_project_db(target).verify_against_progress(progress)
+    except Exception:
+        return None
+    if verdict is False:
+        return "项目数据库与进度文件内容不一致，章节列表可能不是最新（打开章节列表时会自动重新同步）"
+    return None
+
+
 @router.get("/api/status")
 async def status(output_path: str | None = None):
     """查询当前/指定输出目录的流水线状态。
@@ -137,6 +153,11 @@ async def status(output_path: str | None = None):
         "completed": is_completed(progress),
         "blueprint_confirmed": progress.get("blueprint_confirmed", False),
         "usage": progress.get("usage", {}),
+        # P1-3：事后成本账本（逐批 token 明细，前端按单价折算金额）
+        "cost_ledger": build_cost_ledger(progress),
+        # 审计 M3：双写分叉对用户可见——最近一次 DB 同步失败，或 DB
+        # 校验和与当前 progress 不一致时给出提示（正常时为 None）。
+        "db_sync_warning": _db_sync_warning(target, progress),
         "last_heartbeat": state.last_heartbeat or progress.get("last_heartbeat"),
         "batches": {
             "total": len(batches),
@@ -186,7 +207,7 @@ def _read_blueprint_text(target: Path) -> str | None:
 def _read_diag_gaps(diag_path):
     """读取诊断 JSON 目录的 gaps，供断层勾选恢复。"""
     diag_dir = Path(diag_path)
-    gaps = []
+    gaps: list = []
     if not diag_dir.is_dir():
         return gaps
     for f in sorted(diag_dir.glob("diagnose_*.json")):
@@ -304,11 +325,15 @@ def _read_comparison(comp_dir: Path, name: str) -> list[dict]:
     if not _COMPARISON_NAME_RE.match(name):
         return []
     try:
-        f = (comp_dir / name).resolve()
+        raw = comp_dir / name
+        # R3 P3-16(1)：先对未解析路径判符号链接再 resolve——旧顺序
+        # 先 resolve 后 is_symlink，解析后路径几乎永不是链接本体，
+        # 拒绝检查实际失效（与 _list_comparisons 口径不一致）。
+        if raw.is_symlink():
+            return []
+        f = raw.resolve()
         base = comp_dir.resolve()
         if not str(f).startswith(str(base) + os.sep):
-            return []
-        if f.is_symlink():
             return []
     except OSError:
         return []

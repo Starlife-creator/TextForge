@@ -57,7 +57,7 @@ def chapter_groups(chapters, chapter_ids):
     多个虚拟段分到两个批次，缝合阶段就还原不回整章。
     """
     by_id = {c['id']: c for c in chapters}
-    groups = []
+    groups: list = []
     for cid in chapter_ids:
         ch = by_id.get(cid) or {}
         key = ch.get('original_id') if ch.get('is_virtual') else cid

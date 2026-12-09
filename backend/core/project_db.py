@@ -92,13 +92,28 @@ CREATE TABLE IF NOT EXISTS error_logs (
 """
 
 
+def progress_content_hash(progress: dict) -> str:
+    """progress 内容校验和（审计 M3）：规范化序列化后的 sha256。
+
+    与写入端共用同一序列化口径（sort_keys + 紧凑分隔符），供
+    sync_from_progress 落库、状态接口对账时比对双写是否分叉。
+    """
+    import hashlib
+    blob = json.dumps(progress, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _norm_dir_key(path: str | Path) -> str:
+    # R3 P3-05：resolve() 统一路径身份——旧实现只做 abspath+normcase
+    # 不解符号链接，同一目录经真实路径/链接路径拿到两个连接实例，
+    # 并发写同一 .tfproj.db 可互相覆盖并增加 locked 概率。
     try:
-        return os.path.normcase(os.path.abspath(str(path)))
+        return os.path.normcase(str(Path(path).resolve()))
     except OSError:
         return str(path)
 
@@ -115,13 +130,32 @@ def _parse_chapter_num(raw_id: int | str, fallback_order: int = 1) -> int:
     return fallback_order
 
 
+#: _file_char_len 进程级缓存（R3 P3-14 作用域内优化）：键为
+#: (规范路径, mtime_ns, size)，文件内容变更即自动失效。
+_CHAR_LEN_CACHE: dict[tuple, int] = {}
+_CHAR_LEN_CACHE_MAX = 8192
+
+
 def _file_char_len(path: Path) -> int:
+    # sync_from_progress 每次落盘都逐章调本函数读全文，落盘代价
+    # O(全书)；按 (路径, mtime, 大小) 缓存后，未变更文件零读盘。
+    # 整表重写改增量属结构改造，记入 R3 未落地清单。
     try:
-        if not path.is_file() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
             return 0
-        return len(path.read_text(encoding="utf-8", errors="replace").strip())
+        st = path.stat()
+        key = (os.path.normcase(os.path.abspath(str(path))),
+               st.st_mtime_ns, st.st_size)
+        hit = _CHAR_LEN_CACHE.get(key)
+        if hit is not None:
+            return hit
+        value = len(path.read_text(encoding="utf-8", errors="replace").strip())
     except OSError:
         return 0
+    if len(_CHAR_LEN_CACHE) >= _CHAR_LEN_CACHE_MAX:
+        _CHAR_LEN_CACHE.clear()
+    _CHAR_LEN_CACHE[key] = value
+    return value
 
 
 class ProjectDB:
@@ -134,9 +168,42 @@ class ProjectDB:
         self._conn: sqlite3.Connection | None = None
         self._schema_ready = False
 
+    def _quarantine_corrupt_db(self) -> None:
+        """把损坏的 .tfproj.db 改名隔离（R3 P3-04），以便从
+        progress.json 全量回灌重建。旧实现下 DB 字节损坏后
+        ensure_hydrated 在 get_meta 就抛 DatabaseError，
+        chapters/审阅链路永久 500，用户只能手工删文件。
+        调用方须持 _lock（或在连接未建时调用）。"""
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except Exception:
+            pass
+        self._conn = None
+        self._schema_ready = False
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(self.db_path) + suffix)
+            if src.exists():
+                try:
+                    src.rename(
+                        Path(str(self.db_path) + f".corrupt-{ts}" + suffix))
+                except OSError as e:
+                    logger.warning(f"[project_db] 隔离损坏 DB 文件失败 {src}: {e}")
+        logger.warning(
+            f"[project_db] .tfproj.db 已损坏并隔离，将从 progress.json 重建：{self.db_path}")
+
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
+        try:
+            return self._open_conn()
+        except sqlite3.DatabaseError:
+            # 打开/建表阶段发现文件损坏：隔离后重开一次（自愈）
+            self._quarantine_corrupt_db()
+            return self._open_conn()
+
+    def _open_conn(self) -> sqlite3.Connection:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.db_path),
@@ -144,14 +211,24 @@ class ProjectDB:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        if not self._schema_ready:
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-            self._schema_ready = True
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            if not self._schema_ready:
+                conn.executescript(_SCHEMA_SQL)
+                conn.commit()
+                self._schema_ready = True
+        except BaseException:
+            # 句柄不关就退出的话，_quarantine_corrupt_db 的改名在 Windows 上
+            # 必撞 WinError 32（Linux 可改名已打开文件，所以只在 Windows 复现），
+            # 坏文件隔离不掉 ⇒ 自愈必然失败。
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
         self._conn = conn
         return conn
 
@@ -209,22 +286,13 @@ class ProjectDB:
             except json.JSONDecodeError:
                 return default
 
-    def set_meta(self, key: str, value: Any) -> None:
-        now = _utc_now()
-        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
-            conn = self._get_conn()
-            conn.execute(
-                """
-                INSERT INTO project_meta (key, value_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value_json = excluded.value_json,
-                    updated_at = excluded.updated_at
-                """,
-                (key, payload, now),
-            )
-            conn.commit()
+    def verify_against_progress(self, progress: dict) -> bool | None:
+        """对账（审计 M3）：DB 里记录的 progress 内容校验和是否与给定的
+        progress 一致。一致 True、分叉 False、DB 尚无校验和（旧数据）None。"""
+        recorded = self.get_meta("_progress_sha256")
+        if not recorded:
+            return None
+        return recorded == progress_content_hash(progress)
 
     def ensure_hydrated(
         self,
@@ -246,7 +314,12 @@ class ProjectDB:
 
         with self._lock:
             if self.db_path.is_file():
-                recorded = self.get_meta("_progress_stamp")
+                try:
+                    recorded = self.get_meta("_progress_stamp")
+                except sqlite3.DatabaseError:
+                    # 已有连接读到损坏文件：隔离后走下方全量回灌
+                    self._quarantine_corrupt_db()
+                    recorded = None
                 if recorded == stamp:
                     return True
             if progress_loader is None:
@@ -297,6 +370,9 @@ class ProjectDB:
             }
             if stamp is not None:
                 meta_pairs["_progress_stamp"] = stamp
+            # 审计 M3：内容校验和对账——(mtime,size) 指纹理论上可碰撞，
+            # 另存 progress 内容的 sha256，供状态接口核对双写是否分叉。
+            meta_pairs["_progress_sha256"] = progress_content_hash(progress)
 
             conn.executemany(
                 """

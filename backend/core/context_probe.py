@@ -115,6 +115,9 @@ async def probe_context_limit(api_url: str, model: str = "", *, api_key: str = "
                 limit = _dig(resp.json())
                 if limit:
                     return {"limit": limit, "source": source, "url": url}
-            except Exception:
+            except Exception as e:
+                # 审计 L1：探测逐端点尝试，失败可预期但不能全静默——
+                # 全部端点都异常时要能在日志里看出原因。
+                logger.debug(f"[context_probe] 端点探测失败 {url}: {e}")
                 continue
     return None

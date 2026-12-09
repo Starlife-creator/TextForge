@@ -84,9 +84,14 @@ def _segment_already_applied(text: str, patch: dict) -> bool:
     """v8.8 恢复辅助：崩溃可能发生在补丁已应用但游标未持久化时。
     通过判断目标位置当前内容是否已是 replacement，识别"已应用"状态，避免哈希不匹配直接失败。"""
     replacement = s_patch_replacement(patch)
-    if patch['end'] >= len(text) or len(text) - patch['start'] < len(replacement):
+    start = patch['start']
+    # R3 P2-07：旧实现先判 patch['end'] >= len(text) 直接返回 False，
+    # 而尾部补丁的 end 恒等于原文总长、应用后 replacement 变短时
+    # 新文本长度 < end 恒成立——占一半的尾部补丁形态永远识别不出
+    # 「已应用」，续跑误报哈希不匹配。改为只按 start 位置内容比对。
+    if start < 0 or len(text) - start < len(replacement):
         return False
-    return text[patch['start']:patch['start'] + len(replacement)] == replacement
+    return text[start:start + len(replacement)] == replacement
 
 def s_patch_replacement(patch: dict) -> str:
     return patch['replacement']
@@ -202,7 +207,7 @@ async def _stitch_common(prev_file_rel, next_file_rel, output_path, payload_base
         client, payload_base['api_url'], payload, sse_emit_fn, run_id,
         on_retry=_stitch_retry_hook, validate=_validate)
     from core.splitter import _accum_usage
-    _accum_usage(payload_base.get('progress') or {}, usage)
+    _accum_usage(payload_base.get('progress') or {}, usage, stage="stitch")
     prev_repl, next_repl = parsed["prev"], parsed["next"]
     
     return [
@@ -402,7 +407,7 @@ async def stitch_pipeline(output_path, progress, client, payload_base, sse_emit_
             try:
                 patches = await apply_virtual_stitch(virtuals_sorted[i], virtuals_sorted[i + 1],
                     client, payload_base, sse_emit_fn, run_id, chars)
-                patches_by_file = {}
+                patches_by_file: dict = {}
                 for p in patches: patches_by_file.setdefault(p['file'], []).append(p)
                 apply_stitches(output_path, patches_by_file)
                 # 记录必须发生在应用**之后**：applied 标志是 apply_stitches 就地改写的，
@@ -415,7 +420,19 @@ async def stitch_pipeline(output_path, progress, client, payload_base, sse_emit_
                 _record_anchors(progress, patches, output_path)
                 _record_stitch_failure(progress, 1, boundary, e, sse_emit_fn, run_id)
         # 所有虚拟章组都 merge 成父章文件（merge 本身幂等：总是用当前虚拟章内容覆盖父章）
-        merge_virtual_chapters(virtuals_sorted, output_path, progress)
+        # R3 P2-08：merge 旧实现在降级保护之外——某个虚拟章文件
+        # 缺失时 FileNotFoundError 穿透整轮流水线，已重构好的整本
+        # 书进不了 finalize，与本文件「单处失败不拖垮整轮」口径
+        # 不一致。现同边界缝合一样记录失败并跳过：该 original_id
+        # 不记 virtual_done，留待续跑重试。
+        try:
+            merge_virtual_chapters(virtuals_sorted, output_path, progress)
+        except Exception as e:
+            _record_stitch_failure(progress, 1, f"virtual-merge:{original_id}",
+                                   e, sse_emit_fn, run_id)
+            async with state.progress_lock:
+                save_progress_dict(output_path / "progress.json", progress)
+            continue
         virtual_done.append(original_id)
         async with state.progress_lock:
             save_progress_dict(output_path / "progress.json", progress)

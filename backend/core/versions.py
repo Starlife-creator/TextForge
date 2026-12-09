@@ -48,6 +48,7 @@ def snapshot(output_path: Path, novel_name: str = "", keep: int = DEFAULT_KEEP) 
         dest = root / f"{name}_{i}"
         i += 1
     try:
+        _assert_no_symlinks(final_dir)
         shutil.copytree(final_dir, dest)
     except Exception as e:
         logger.warning(f"[versions] 快照失败 {dest}: {e}")
@@ -101,20 +102,34 @@ def list_versions(output_path: Path) -> list[dict]:
     return out
 
 
+def _assert_no_symlinks(root: Path) -> None:
+    """审计 L5：copytree 默认跟随符号链接，与 chapters/status 两处
+    「显式拒绝符号链接」的口径不一致——版本目录里植入一个指向外部
+    的链接，快照/恢复就会把外部内容拷进成品（或反之）。复制前整树
+    扫描，发现任何符号链接即拒绝。"""
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"版本目录包含符号链接，拒绝复制：{p}")
+
+
 def restore(output_path: Path, version_id: str) -> dict:
     """把指定版本还原回 03_final/。还原前先给当前版本做一次快照（可再回退）。"""
     root = _versions_root(output_path)
     src = root / version_id
-    # 目录穿越防护：version_id 只允许根目录下的直接子目录名
-    if not version_id or "/" in version_id or "\\" in version_id or ".." in version_id:
+    # R3 P3-06：白名单校验——旧实现是黑名单（拒 /、\、..），
+    # version_id="." 三项全不命中、src 即 _versions 根目录本身，
+    # 可把版本根当一个版本还原、污染成品目录。现要求 id 必须是
+    # list_versions 返回过的名字，且解析后父目录恰为版本根。
+    known_ids = {v["id"] for v in list_versions(output_path)}
+    if not version_id or version_id not in known_ids:
+        raise ValueError("非法的版本号")
+    if src.resolve().parent != root.resolve():
         raise ValueError("非法的版本号")
     if not src.is_dir():
         raise FileNotFoundError(f"版本不存在：{version_id}")
     # 回滚前先对双引擎 .tfproj.db 执行 WAL TRUNCATE checkpoint 并关闭连接，保证目录状态一致无锁
     from core.project_db import checkpoint_project_db
     checkpoint_project_db(output_path)
-    # 先快照当前成品，保证「恢复」这个动作本身可被回退
-    cur_name = snapshot(output_path, novel_name="恢复前")
     final_dir = output_path / "03_final"
     # 临时/备份名带时间戳：上一轮删不掉的残留（杀软、Word 占用）不该让此后每次
     # 恢复都卡在预清理上。
@@ -124,8 +139,15 @@ def restore(output_path: Path, version_id: str) -> dict:
     # 未绑定的名字会再抛 NameError，把真实异常盖掉、还残留临时目录。
     backup_dir = output_path / f"._restore_old_{_ts}"
     replaced = False
+    # R3 P2-13：先把目标版本复制到 _versions 之外的临时区，再做恢复前
+    # 快照——旧顺序下 snapshot 的 prune（keep=10）在版本已满时恰好先把
+    # 「要恢复的最旧版本」删掉，随后 copytree 报 FileNotFoundError，
+    # 恢复最旧版本必失败。临时区不在 prune 范围内，目标版本得以保全。
+    _assert_no_symlinks(src)
+    shutil.copytree(src, tmp)
+    # 先快照当前成品，保证「恢复」这个动作本身可被回退
+    cur_name = snapshot(output_path, novel_name="恢复前")
     try:
-        shutil.copytree(src, tmp)
         if final_dir.exists():
             shutil.move(str(final_dir), str(backup_dir))
         # shutil.move 在目标目录**已存在**时不抛异常，而是把源嵌进去（实测返回

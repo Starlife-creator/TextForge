@@ -67,7 +67,16 @@ def _safe_filename(name: str) -> str:
     for ch in '<>:"/\\|?*': name = name.replace(ch, '_')
     if name.upper().split('.')[0] in {"CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"}:
         name = f"_{name}"
-    return name.strip() or "重构终稿"
+    name = name.strip() or "重构终稿"
+    # R3 P2-18：长度截断——旧实现不截断，书名/源文件名很长时成品
+    # 名在 Windows 260 字符路径上限下写盘失败、且失败发生在流水线
+    # 最后一步。截断到 80 字并加 8 位短哈希防不同长名截断后撞名。
+    if len(name) > 80:
+        import hashlib
+
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+        name = f"{name[:71]}_{digest}"
+    return name
 
 def _cleanup_backups(backup_dir: Path, keep: int = BACKUP_KEEP):
     """v8.8 新增：_backup 只保留最近 keep 个，避免无限增长。
@@ -121,10 +130,21 @@ def phase4_finalize(output_path: Path, progress: dict, req):
     
     novel_name = _safe_filename(progress.get('novel_name') or '重构终稿')
     rich = bool(getattr(req, "rich_text", False))
+    # R2-13：成品元数据作者（请求字段优先，其次 progress 记录）
+    author = (getattr(req, "author", "") or progress.get("author") or "")
+    if not isinstance(author, str):
+        author = ""
+    # R2-13：声明文本只算一次，合并终稿内嵌（txt 末页/docx 首页）
+    try:
+        from core.ai_statement import build_ai_statement as _mk_stmt
+        statement_text = _mk_stmt(progress)
+    except Exception:
+        statement_text = ""
 
     if req.input_mode == "single_file":
         output_file = final_dir / f"{novel_name}_重构终稿.{output_format}"
-        _write_with_backup(output_file, merged_texts, output_format, backup_dir, rich=rich)
+        _write_with_backup(output_file, merged_texts, output_format, backup_dir,
+                           rich=rich, author=author, statement=statement_text)
     else:
         # 逐章文件名必须去非法字符 + 去重：多文件模式允许 txt/md/docx 混放，
         # 「001.txt」与「001.md」会生成同一个 重构_001.{fmt}，后者静默覆盖前者。
@@ -141,7 +161,8 @@ def phase4_finalize(output_path: Path, progress: dict, req):
             output_file = final_dir / out_name
             _write_with_backup(output_file, [text], output_format, backup_dir, rich=rich)
         output_file = final_dir / f"{novel_name}_重构终稿.{output_format}"
-        _write_with_backup(output_file, merged_texts, output_format, backup_dir, rich=rich)
+        _write_with_backup(output_file, merged_texts, output_format, backup_dir,
+                           rich=rich, author=author, statement=statement_text)
 
     # #20：勾选 export_epub 时额外产出 EPUB（导航目录 + 粗斜体映射）；失败不阻断其他格式交付。
     if getattr(req, "export_epub", False):
@@ -151,8 +172,12 @@ def phase4_finalize(output_path: Path, progress: dict, req):
             for ch, text in zip(original_chapters, merged_texts, strict=False)
         ]
         try:
+            # P1-4：EPUB 首页内嵌如实 AI 参与声明
+            from core.ai_statement import build_ai_statement
+            epub_chapters = [{"id": "ai_statement", "title": "AI 参与声明",
+                              "text": build_ai_statement(progress)}] + epub_chapters
             write_epub(final_dir / f"{novel_name}_重构终稿.epub", epub_chapters,
-                       title=novel_name_raw)
+                       title=novel_name_raw, author=author)
             progress["epub_export"] = {"status": "ok",
                                        "generated_at": datetime.datetime.now().isoformat(timespec="seconds")}
         except Exception as e:
@@ -164,6 +189,17 @@ def phase4_finalize(output_path: Path, progress: dict, req):
                 "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             }
             logger.warning(f"[finalize] EPUB 导出失败（继续交付其他格式）: {e}", exc_info=True)
+
+    # P1-4：AI 参与声明随成品交付（独立 txt，如实标注，不可规避）
+    try:
+        from core.ai_statement import build_ai_statement
+        atomic_write_text(final_dir / f"{novel_name}_AI参与声明.txt",
+                          build_ai_statement(progress))
+        progress["ai_statement"] = {"status": "ok"}
+    except Exception as e:
+        progress["ai_statement"] = {"status": "failed",
+                                    "error": f"{type(e).__name__}: {e}"[:300]}
+        logger.warning(f"[finalize] AI 参与声明写出失败（继续）: {e}")
 
     _cleanup_backups(backup_dir)
     write_stitch_report(output_path, progress)
@@ -205,7 +241,12 @@ def write_quality_report_safely(output_path: Path, progress: dict, *,
         logger.warning(f"[finalize] 质量报告生成失败（成品照常交付）: {e}", exc_info=True)
 
 def _write_with_backup(output_file: Path, texts: list, ext: str, backup_dir: Path,
-                       *, rich: bool = False):
+                       *, rich: bool = False, author: str = "",
+                       statement: str = ""):
+    # R2-13：合并终稿内嵌 AI 参与声明——txt/md 放末页、docx 放首页；
+    # 逐章文件不传 statement，不受影响
+    if statement:
+        texts = ([statement] + list(texts)) if ext == "docx" else (list(texts) + [statement])
     if output_file.exists():
         backup_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -216,6 +257,7 @@ def _write_with_backup(output_file: Path, texts: list, ext: str, backup_dir: Pat
             i += 1
         shutil.copy2(output_file, backup_file)
     if ext == "docx":
-        write_chapters_docx(texts, str(output_file), rich=rich, title=output_file.stem)
+        write_chapters_docx(texts, str(output_file), rich=rich,
+                            title=output_file.stem, author=author or None)
     else:
         atomic_write_text(output_file, "\n\n---\n\n".join(texts))
