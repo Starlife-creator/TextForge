@@ -239,8 +239,10 @@ PR #4 首次 CI（run 48267345523）四条腿红：static 的 `format:check`、r
 | R3-CI-1 排版 | `src/App.vue`、`src/api/sse.test.ts`、`src/components/SettingsModal.vue` 按 Prettier 重排（只改排版，不改行为） | `npm run format:check` 全绿、`npm run lint` exit 0、vitest 52 项通过 | 三文件再出现格式差异即 CI 红 |
 | R3-CI-2 dev 锁平台依赖 | 补 `pefile==2023.2.7`（win32）、`pywin32-ctypes==0.2.3`（win32）、`macholib==1.16.4`（darwin）、`colorama==0.4.6`（win32），带 `sys_platform` 标记与 sha256 | 本机 `pip install --dry-run -r requirements-dev.txt` exit 0；PyPI 查这 4 个包漏洞数均为 0 | 去掉任一条 ⇒ Windows/macOS runner 的安装步骤红 |
 | R3-CI-3 Cargo.lock 漏洞 | cookie 0.18.2→0.18.3、quinn-proto 0.11.18→0.11.19、quinn-udp 0.5.15→0.5.16、serde_json 1.0.151→1.0.157、url 2.5.8→2.5.9、form_urlencoded 1.2.2→1.2.3（url 2.5.9 的新下限）；锁内 textforge 0.13.1→0.13.2 与 Cargo.toml 对齐 | 6 个 checksum 逐条对照 crates.io 索引一致；OSV 核 8 条 RUSTSEC 的 fixed 版本均 ≤ 新版本；`cargo check` / `cargo test` 离线 exit 0、18 项通过、锁文件未被 cargo 改写 | 任一条退回旧版本 ⇒ `cargo audit` 红 |
+| R3-CI-4 Windows mypy | `os.startfile` 的 `# type: ignore[attr-defined]` 补 `unused-ignore`（R3 打开 `warn_unused_ignores` 后，win32 平台上该忽略变多余，windows-latest 的 mypy 步红） | mypy 1.19.1 / 1.13.0 在 win32/linux/darwin 三平台各 58 文件 0 错误；ruff 全过 | 去掉 `unused-ignore` ⇒ Windows mypy 步红 |
+| R3-CI-5 DB 自愈 | `_open_conn` 失败即关闭连接：原先损坏文件句柄未关，隔离改名在 Windows 撞 WinError 32，自愈必失败（Linux 可改名已打开文件，只在 Windows 复现）；`test_current_output_directory_allowed` 补桩 `os.startfile` | 本机 Windows `pytest tests -q` 491 passed / 9 skipped、regression 与 event-stream 全过 | 关掉失败分支的 `conn.close()` ⇒ 损坏 DB 用例在 Windows 红 |
 
-> **批 11 收口（2026-12-09）**：三个提交 ✅ c199036 / ✅ 6a9c412 / ✅ 0ef7a86 各只动一处。**未落地**：19 条 `cargo audit` 警告级条目（3 unsound / 10 unmaintained / 6 yanked）未处理——`cargo audit` 今日不因其失败，其中 glib ≥0.20 要 tauri 2.13 全栈升级，留独立批次；P5-08 依赖重锁（含 mypy 2.x）仍按批 10 收口留独立批次。
+> **批 11 收口（2026-12-09）**：五个提交 ✅ c199036 / ✅ 6a9c412 / ✅ 0ef7a86 / ✅ a5bcf78 / ✅ 0db07e2 各只动一处。**未落地**：19 条 `cargo audit` 警告级条目（3 unsound / 10 unmaintained / 6 yanked）未处理——`cargo audit` 今日不因其失败，其中 glib ≥0.20 要 tauri 2.13 全栈升级，留独立批次；本机受限沙箱下的 9 项 skip（POSIX fsync、符号链接、权限、CI 专属）与 2 项最初红（已由 R3-CI-5 修掉）见上表；P5-08 依赖重锁（含 mypy 2.x）仍按批 10 收口留独立批次。
 
 ## 3. 本轮明确不做
 
