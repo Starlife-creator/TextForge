@@ -4,6 +4,7 @@
 白名单口径。现限定当前 run 输出目录或历史注册表中的目录。
 """
 import asyncio
+import os
 
 import pytest
 from fastapi import HTTPException
@@ -23,6 +24,9 @@ def test_current_output_directory_allowed(tmp_path, monkeypatch):
     opened = []
     monkeypatch.setattr(
         "subprocess.Popen", lambda args: opened.append(args))
+    if hasattr(os, "startfile"):
+        # Windows 走 os.startfile：只记调用，不真拉起文件管理器。
+        monkeypatch.setattr(os, "startfile", lambda path: opened.append(path))
     state.current_output_path = str(tmp_path)
     try:
         result = asyncio.run(open_output({"output_path": str(tmp_path)}))

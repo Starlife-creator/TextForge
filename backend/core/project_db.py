@@ -211,14 +211,24 @@ class ProjectDB:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        if not self._schema_ready:
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-            self._schema_ready = True
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            if not self._schema_ready:
+                conn.executescript(_SCHEMA_SQL)
+                conn.commit()
+                self._schema_ready = True
+        except BaseException:
+            # 句柄不关就退出的话，_quarantine_corrupt_db 的改名在 Windows 上
+            # 必撞 WinError 32（Linux 可改名已打开文件，所以只在 Windows 复现），
+            # 坏文件隔离不掉 ⇒ 自愈必然失败。
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
         self._conn = conn
         return conn
 
