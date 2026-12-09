@@ -18,7 +18,10 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-shell = "2"
-reqwest = { version = "0.12", features = ["rustls-tls", "json"], default-features = false }
+# 外壳只对 127.0.0.1 的 sidecar 发 plain HTTP（见 lib.rs / backend.rs），从不需要 TLS。
+# reqwest 0.13 起 rustls-tls 改名 rustls 且默认走 aws-lc-rs（Windows 上要 NASM），
+# 所以这里不开任何 TLS feature：既不引入新的原生加密依赖，也不让锁里多留一版 reqwest。
+reqwest = { version = "0.13", features = ["json"], default-features = false }
 # 只用到 tokio::time::sleep 与 tokio::task::spawn_blocking；"full" 会拉进
 # net/process/fs/signal 等一堆用不上的模块，白白拖慢编译、增大体积。
 tokio = { version = "1", features = ["rt", "time"] }
@@ -29,7 +32,7 @@ uuid = { version = "1", features = ["v4"] }
 
 # 孤儿进程看门狗要用 OpenProcess 探测 PID 存活；不引整个 winapi，只取这两个模块。
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
