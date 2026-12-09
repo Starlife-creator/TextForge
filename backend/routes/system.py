@@ -256,7 +256,7 @@ async def system_open(payload: dict = Body(...)):
         raise HTTPException(404, f"路径不存在: {p}")
     try:
         if sys.platform == "win32":
-            os.startfile(str(p))          # type: ignore[attr-defined]
+            os.startfile(str(p))          # type: ignore[attr-defined, unused-ignore]
         elif sys.platform == "darwin":
             subprocess.Popen(["open", str(p)])
         else:
