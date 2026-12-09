@@ -216,6 +216,20 @@ B4.1 ✅ 0bde150 | Rust 侧 `create_dir_all` 失败 ⇒ **不注入** `TEXTFORGE
 
 > **批 9 收口（2026-12-08）**：后端 pytest 389 passed/1 skipped（批 8 基线 360）、ruff 全过、mypy 0 errors（58 文件）、regression/event-stream/e2e（147 项）全过；前端 vitest 48、vue-tsc 0、生产构建成功（主 JS 147.40 kB）。**未落地**：① 巨型文件拆分剩余步骤——Workbench 样式三分与子组件抽取、App.vue composables 化（usePrefs 先行）、regen 簇外移，属机械大重构后续批次；② ruff B904 存量 30 处——按 R2 §3.3 保持独立治理，不机械改写（raise_internal_error 模式需逐处判定 from 语义）；③ 前端弹窗 focus trap/焦点恢复（F-12）与 CSP connect-src 收紧（随机端口下无法枚举，维持 localhost 通配并记录在案）。
 
+## 2.11 批 10：2026-12-09 第三轮审计（R3）全面修复（分支 fix/audit-r3-remediation）
+
+五路分项审计共 75 项新发现（P1 canon/账本 15、P2 流水线/导出 19、P3 接口/安全 19、P4 前端 11、P5 测试/工具链 11；高 9 / 中 33 / 低 33），逐项报告见仓外 `~/workspace/repo-audits/textforge-audit-r3.md`（R3 编号与 P 编号映射）。
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R3-P1 canon/账本（15 项） | pending_updates 落盘消费、regen 消耗入账、预算互借救饿死、归档阈值与提示词截断修正等 | `tests/test_canon_r3.py`、`test_cost_ledger_r3.py`、`test_regen_usage_r3.py`、`test_api_usage_r3.py` | pending 再次无人消费即回归 |
+| R3-P2 流水线/导出（19 项） | 无空行长章虚拟化、版本满 10 恢复、polish 温度接线、EPUB/缝合/终稿边界、提示词哈希注册表 | `tests/test_splitter_r3.py` 等 9 个 r3 测试文件 | 提示词文本变更未重登记哈希即回归 |
+| R3-P3 接口/安全（19 项） | finally 落盘 run 守卫、restore 白名单、DB 损坏自愈、路径键规范化、SSE 脱敏与订阅上限、端口文件独占认领、输入封顶 | `tests/test_*_r3.py` 共 12 个文件 | DB 损坏再抛 DatabaseError 即回归 |
+| R3-P4 前端（11 项） | 非 diff 模式切章拉全文（防跨章污染）、SSE 重放闸门守卫、快捷键排除按钮焦点、fetchStatus 代次、三处慢响应代次守卫、重启去假报、异步组件兜底、日志截断明示、prefs 夹值、sse 单测 | vitest 52、vue-tsc 0、生产构建 | 轻量响应再降级全文即回归 |
+| R3-P5 测试/工具链（11 项） | chapter_ai/context_probe 迁 pytest（0%→86%/62%）、control/finalize 补用例（15%→32%/18%→53%）、canon 预算挤压用例、mypy 全局 check_untyped_defs+删自家包 ignore 后门（修 25 错误）、版本口径统一 3.12、.gitignore 补私钥规则、AGENTS.md 口径修正 | mypy 0 错误、pytest 全量 | check_untyped_defs 关回去即回归 |
+
+> **批 10 收口（2026-12-09）**：后端 pytest 499 passed/1 skipped（批 9 基线 389）、ruff 全过、mypy 0 errors（58 文件，全局 check_untyped_defs 已开）、regression/event-stream 全过、e2e 以净化 no_proxy 环境本机 Linux 重跑定性（结果见仓外报告）；前端 vitest 52、vue-tsc 0、生产构建成功。**未落地**：① P3-02 run_id 全面强制必填（需 e2e 同步改造）；② P3-14 整表重写改增量（已落 (mtime,size) 字数缓存）；③ P5-02 phase3/pipeline 本体假 LLM 夹具；④ P5-08 依赖重锁（含 mypy 2.x 大版本）留独立批次；⑤ workflow 改动（覆盖率门槛/三平台脚本/分支触发）提取至仓外 `tf-r3-build-check.yml.txt`；⑥ 遗留：regen 簇外移（与 refactor 内部深耦合）、Workbench 样式拆分、App.vue composables 化、B904 存量 30 处、CSP 收紧、组件挂载测试（缺 @vue/test-utils）。
+
 ## 3. 本轮明确不做
 
 - **状态拆分 / 单写者队列**（R6+R7 的正解）：需要改 `progress_lock` 的所有权模型，属架构项，需拍板后单开一轮；本轮只落 B2.3 这种不动模型的半步。**重测条件**：若 `progress.json` 实际尺寸分布中位数 > 30 MB，或 `/api/status` p99 > 200 ms，必须启动。
