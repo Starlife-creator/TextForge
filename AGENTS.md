@@ -39,7 +39,7 @@
 | job | 跑在哪 | 跑什么 | 与本地命令的对应 |
 |---|---|---|---|
 | `static`「静态检查（前端 + Rust）」 | `windows-latest` | `npm ci` → `npm run test` → `npm run lint` → `npm run format:check` → `npm run build` → 占位 sidecar → `cargo check` → `cargo test` → `npm audit --omit=dev --audit-level high` | F1/F2/F3/F4 + Rust |
-| `backend-check`「后端单测 / 代码质量」 | matrix：`windows-latest` / `ubuntu-latest` / `macos-latest` | `ruff check .` → `mypy --config-file mypy.ini .` → `python -m pytest tests -q` →（仅 Windows）`regression_test.py` + `test_event_stream.py` → `pip-audit -r requirements.txt` → dev 工具链扫描（只记录不阻断） | B5/B6/B1/B2/B3 |
+| `backend-check`「后端单测 / 代码质量」 | matrix：`windows-latest` / `ubuntu-latest` / `macos-latest` | `ruff check .` → `mypy --config-file mypy.ini .` → `python -m pytest tests -q` →（仅 Windows）`regression_test.py` + `test_event_stream.py` → `pip-audit -r requirements.txt` → dev 工具链扫描（阻断，2026-12-08 起；R3 P5-10 修正此处过时口径） | B5/B6/B1/B2/B3 |
 | `e2e`「端到端（mock LLM 真跑 phase0→phase4）」 | `windows-latest` | `python test_e2e_pipeline.py` | B4 |
 | `rust-nonwindows`「Rust 编译（非 Windows）」 | `ubuntu-latest` | `cargo check` + `cargo audit` | 仅 Rust |
 

@@ -1,6 +1,15 @@
+# R3 P5-07：版本口径统一到运行时下限 3.12（main.py 门槛、
+# 本地 venv 均为 3.12；CI 的 3.13 仍在支持范围内）。
+# 此前 pyproject 无 [project] 表，包元数据层面对支持版本
+# 零声明，ruff/mypy 却按 3.13 检查，三方口径不一致。
+[project]
+name = "textforge-backend"
+version = "0.0.0"
+requires-python = ">=3.12"
+
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py312"
 
 [tool.ruff.lint]
 # 只保留能抓真实缺陷的规则：语法错误、pyflakes（未定义/未使用）、bugbear。

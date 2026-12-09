@@ -27,13 +27,13 @@ def _book(tmp: Path) -> Path:
 def test_estimate_cache_hits_on_same_input(tmp_path, monkeypatch):
     book = _book(tmp_path)
     calls = {"n": 0}
-    orig = estimate.chapter_token_sizes
+    orig = estimate.chapter_groups
 
     def spy(req):
         calls["n"] += 1
         return orig(req)
 
-    monkeypatch.setattr(estimate, "chapter_token_sizes", spy)
+    monkeypatch.setattr(estimate, "chapter_groups", spy)
     estimate._ESTIMATE_CACHE.clear()
 
     first = estimate.estimate_run(_req(book))
@@ -46,13 +46,13 @@ def test_estimate_cache_hits_on_same_input(tmp_path, monkeypatch):
 def test_estimate_cache_keyed_by_context_window(tmp_path, monkeypatch):
     book = _book(tmp_path)
     calls = {"n": 0}
-    orig = estimate.chapter_token_sizes
+    orig = estimate.chapter_groups
 
     def spy(req):
         calls["n"] += 1
         return orig(req)
 
-    monkeypatch.setattr(estimate, "chapter_token_sizes", spy)
+    monkeypatch.setattr(estimate, "chapter_groups", spy)
     estimate._ESTIMATE_CACHE.clear()
 
     small = estimate.estimate_run(_req(book, context_window=8000))
@@ -66,13 +66,13 @@ def test_estimate_cache_keyed_by_context_window(tmp_path, monkeypatch):
 def test_estimate_cache_busts_when_file_changes(tmp_path, monkeypatch):
     book = _book(tmp_path)
     calls = {"n": 0}
-    orig = estimate.chapter_token_sizes
+    orig = estimate.chapter_groups
 
     def spy(req):
         calls["n"] += 1
         return orig(req)
 
-    monkeypatch.setattr(estimate, "chapter_token_sizes", spy)
+    monkeypatch.setattr(estimate, "chapter_groups", spy)
     estimate._ESTIMATE_CACHE.clear()
 
     estimate.estimate_run(_req(book))

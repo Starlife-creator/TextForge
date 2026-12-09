@@ -132,7 +132,8 @@ def test_restore_rejects_path_traversal_and_invalid_version_id(tmp_path):
     for bad in ("", "/", "../x", "a/b", "a\\b", ".."):
         with pytest.raises(ValueError, match="非法的版本号"):
             versions.restore(out, bad)
-    with pytest.raises(FileNotFoundError):
+    # R3 P3-06：白名单口径下未知 id 与非法 id 同样拒绝
+    with pytest.raises(ValueError, match="非法的版本号"):
         versions.restore(out, "missing-version")
 
 

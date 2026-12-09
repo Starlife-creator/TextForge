@@ -33,7 +33,8 @@ def test_apply_extract_full_cycle():
     assert stats == {"new_persons": 1, "person_updates": 0,
                      "new_foreshadows": 1, "resolved_foreshadows": 1,
                      "pending_updates": 0,
-                     "relation_updates": 0, "assets": 0}
+                     "relation_updates": 0, "assets": 0,
+                     "skipped_foreshadows": 0}
     f = next(x for x in c["foreshadows"] if "玉佩" in x["description"])
     assert f["status"] == "resolved" and f["resolved_chapter"] == "7"
     p = c["persons"][0]

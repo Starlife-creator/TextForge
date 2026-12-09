@@ -59,6 +59,13 @@ backend/*.spec
 !.env.example
 *.pem
 *.key
+# R3 P5-11：无扩展名私钥与证书/凭据文件（*.key 兜不住）
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+*.keystore
+credentials*.json
 
 # 工具缓存
 .ruff_cache/
