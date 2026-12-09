@@ -1,16 +1,17 @@
-# #14 运行时直接依赖清单（pip-compile 输入；只列直接依赖，传递依赖由工具解析）。
+# #14 运行时直接依赖清单（uv pip compile 输入；只列直接依赖，传递依赖由工具解析）。
 #
-# 哈希锁已落地（2026-12-08，审计 H2）：requirements.txt 为 pip-compile
-# --generate-hashes 生成的全量锁文件（含全部传递依赖与 sha256 哈希），
-# pip 安装时自动进入 --require-hashes 校验模式。更新依赖时重新生成：
-#   python -m pip install pip-tools
-#   pip-compile --generate-hashes requirements.in -o requirements.txt
+# 哈希锁已落地（2026-12-08，审计 H2）：requirements.txt 为全量锁文件（含全部
+# 传递依赖与 sha256 哈希），pip 安装时自动进入 --require-hashes 校验模式。
+# 更新依赖时重新生成。--universal 一次解析出 Windows/macOS/Linux 全平台依赖；
+# 缺了它，锁里会没有 colorama 这类平台专属包，Windows 上 --require-hashes 直接失败：
+#   uv pip compile --universal --generate-hashes --no-strip-extras --python-version 3.12 \
+#     --output-file requirements.txt requirements.in
 # 前端依赖复现由 package-lock.json + `npm ci` 保证；Rust 侧由 Cargo.lock 保证。
 
-fastapi==0.141.1
-uvicorn==0.53.0
-httpx[socks]==0.28.1
+fastapi==0.166.0
+uvicorn==0.56.0
+httpx[socks]==0.29.0
 python-docx==1.2.0
-pydantic==2.13.5
-chardet==7.6.0
+pydantic==2.14.4
+chardet==7.7.0
 cn2an==0.5.24

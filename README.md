@@ -163,10 +163,13 @@ npm run tauri dev               # 终端 B
 | 前端构建 | `npm run build` | `vue-tsc --noEmit && vite build` |
 | Rust 单测 | `cd src-tauri && cargo test` | 需 Rust 工具链 |
 
-> 离线环境：`requirements-dev.txt` 已手动锁定版本；`requirements.in` /
-> `requirements-dev.in` 是 `pip-compile --generate-hashes` 的输入，联网后生成带哈希的
-> 锁文件替换当前运行时清单（#14）。架构边界、状态机与持久化清单见
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> 离线环境：`requirements.txt` / `requirements-dev.txt` 是带 sha256 的全量哈希锁
+> （`pip install -r` 自动进入 `--require-hashes` 校验）；`requirements.in` /
+> `requirements-dev.in` 只列直接依赖，是 `uv pip compile` 的输入，联网后重新生成。
+> 生成命令写在两个 `.in` 文件头部，**务必带 `--universal`**：缺了它锁里会没有
+> `colorama`（win32）、`pefile` / `pywin32-ctypes`（win32）、`macholib`（darwin）
+> 这类平台专属包，Windows/macOS 上 `--require-hashes` 直接失败（#14）。架构边界、
+> 状态机与持久化清单见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 代码风格由 `eslint.config.js`（ESLint 10 扁平配置）+ `.prettierrc.json` 统一，
 两者的规则边界靠 `@vue/eslint-config-prettier` 划开，CI 里都会阻断。

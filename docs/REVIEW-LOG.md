@@ -244,6 +244,19 @@ PR #4 首次 CI（run 48267345523）四条腿红：static 的 `format:check`、r
 
 > **批 11 收口（2026-12-09）**：五个提交 ✅ c199036 / ✅ 6a9c412 / ✅ 0ef7a86 / ✅ a5bcf78 / ✅ 0db07e2 各只动一处。**未落地**：19 条 `cargo audit` 警告级条目（3 unsound / 10 unmaintained / 6 yanked）未处理——`cargo audit` 今日不因其失败，其中 glib ≥0.20 要 tauri 2.13 全栈升级，留独立批次；本机受限沙箱下的 9 项 skip（POSIX fsync、符号链接、权限、CI 专属）与 2 项最初红（已由 R3-CI-5 修掉）见上表；P5-08 依赖重锁（含 mypy 2.x）仍按批 10 收口留独立批次。
 
+## 2.13 批 12：2026-12-09 依赖全量刷新（分支 fix/dep-refresh）
+
+批 10 收口留下的 ④ P5-08 依赖重锁（含 mypy 2.x）与批 11 留下的 19 条 `cargo audit` 警告级条目，本批一并处理：能升的升到最新兼容版，升不了的写明原因与重测条件。
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R3-P5-08a Cargo 依赖 | `cargo update` 一次升到最新兼容版：tauri 2.11.5→2.13.0、wry 0.55.1→0.58.2、tao 0.35.3→0.38.0、gtk 0.18.2→0.19.0、glib 0.18.5→0.22.11、webkit2gtk 2.0.2→3.1.0、tokio 1.53.1→1.54.1、rustix 1.1.5→1.1.6、serde 1.0.229→1.0.230、pin-project-lite 0.2.17→0.2.19、yoke(-derive) 0.8.3→0.8.4、urlpattern 0.3.0→0.6.0；proc-macro-error 与 unic-* 整条移除。直接依赖跟进：reqwest 0.12→0.13（外壳只对 127.0.0.1 发 plain HTTP，不开任何 TLS feature，锁里不再有 rustls/ring/quinn）、windows-sys 0.59→0.101。锁内包数 522→464 | `cargo check` 0 warning、`cargo test` 18 项通过、锁文件未被 cargo 改写；本机 `cargo audit` 警告级条目 19→4、yanked 0 | 任一条退回旧版本 ⇒ `cargo audit` 重新出现漏洞或 yanked 警告 |
+| R3-P5-08b 后端哈希锁 | 两份锁改用 `uv pip compile --universal --generate-hashes` 生成，一次解析覆盖 Windows/macOS/Linux；升级 mypy 1.19.1→2.4.1、ruff 0.14.10→0.17.6、pytest-asyncio 1.3.0→1.5.0、pytest-cov 7.0.0→7.1.0、pyinstaller 6.12.0→6.22.3、fastapi 0.141.1→0.166.0、uvicorn 0.53.0→0.56.0、httpx 0.28.1→0.29.0、pydantic 2.13.5→2.14.4、chardet 7.6.0→7.7.0 | 全新 venv 按哈希校验安装后：ruff 全过、mypy 三平台 0 错误、pytest 491 passed/9 skipped、regression 与 event-stream 全过、e2e 147 项全过、PyInstaller onedir 打包的 sidecar 实跑 `/api/health` 200；OSV 查 45 个钉死版本 0 漏洞；fastapi 0.166 自带遥测默认不启用（enabled=False） | 去掉 `--universal` ⇒ Windows/macOS 的 `--require-hashes` 安装红 |
+| R3-P5-08c mypy 2.x 适配 | `routes/chapters.py` 的 `search_res` 显式标注 `dict[str, Any]`（mypy 2.x 把三目两个分支并成 `Any | object`） | mypy 2.4.1 与 1.19.1 在 win32/linux/darwin 均 0 错误 | 去掉标注 ⇒ mypy 2.x 报 operator / arg-type |
+| 文档 | README 的锁生成命令由 pip-compile 改为 uv，并写明 `--universal` 的必要性 | — | — |
+
+> **批 12 收口（2026-12-09）**：四个提交 ✅ fa079cd / ✅ c1f9e24 / ✅ 716ef34 / ✅ 8384716。`cargo audit` 警告级条目 19→4（8 个漏洞已在批 11 清零）。**未落地**：剩下 4 条 unmaintained 均无修复版本——`chrono 0.4.45`（serde_with 的可选依赖，任何 target 都不编译，只存在于锁里）、`zbus_names 4.3.5` / `zvariant 5.15.1` / `zvariant_derive 5.15.1`（tauri-plugin-single-instance → zbus 5，仅 Linux；zbus 6 已弃用这三者，但插件要求 `^5.9`）。**重测条件**：tauri-plugin-single-instance 放宽到 zbus 6、或 serde_with 去掉 chrono 可选依赖时立即复测。本机 MSVC 在 `/Z7` 下对 ring 的 `curve25519.c` 报 D8050，用升级前的锁在同一 worktree 同样复现，属本机环境而非本次升级引入。
+
 ## 3. 本轮明确不做
 
 - **状态拆分 / 单写者队列**（R6+R7 的正解）：需要改 `progress_lock` 的所有权模型，属架构项，需拍板后单开一轮；本轮只落 B2.3 这种不动模型的半步。**重测条件**：若 `progress.json` 实际尺寸分布中位数 > 30 MB，或 `/api/status` p99 > 200 ms，必须启动。
