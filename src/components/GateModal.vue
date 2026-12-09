@@ -19,6 +19,28 @@ withDefaults(
 );
 
 const emit = defineEmits<{ (e: 'close'): void }>();
+
+// R3 遗留项（最小实现）：Tab 焦点陷阱——焦点循环限定在弹窗内，
+// 不落到遮罩后的页面（完整焦点恢复/多层弹窗栈仍未做）。
+function onKeydownTrap(e: KeyboardEvent) {
+  if (e.key !== 'Tab' || !root.value) return;
+  const focusables = root.value.querySelectorAll<HTMLElement>(
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  );
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (e.shiftKey) {
+    if (active === first || active === root.value) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 const root = ref<HTMLElement | null>(null);
 // 打开即聚焦容器：键盘/读屏用户不至于落在遮罩后面的页面上。
 // 刻意**不**响应 Escape：闸门要求显式选择，不存在「按 Esc 不了了之」。
@@ -35,6 +57,7 @@ onMounted(() => root.value?.focus());
       aria-modal="true"
       :aria-label="title"
       tabindex="-1"
+      @keydown="onKeydownTrap"
     >
       <div class="gate-head">
         <span class="gate-seal" aria-hidden="true">审</span>

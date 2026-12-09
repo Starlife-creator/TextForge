@@ -221,9 +221,23 @@ async function loadChapterDiff(chapterNum: number, full = false) {
   loadingDiff.value = true;
   localNotice.value = '';
   try {
-    // R2-06：默认只拉 diff 块；并排/编辑模式经 watch 补拉全文
-    const d = await fetchChapterDiff(props.port, chapterNum, props.outputPath, full);
+    // R3 P4-01：非 diff 模式（并排/编辑）下任何入口都必须拉全文。
+    // R2-06 仅在模式切换瞬间补拉，切章/后台刷新/保存回拉走轻量
+    // 响应覆盖全文：并排两栏变空白，编辑模式 draftText 残留
+    // 上一章正文，误存即跨章正文污染（数据损坏级）。
+    const needFull = full || centerMode.value !== 'diff';
+    const d = await fetchChapterDiff(props.port, chapterNum, props.outputPath, needFull);
     if (gen !== diffGen) return;
+    // 轻量响应不得降级同章已有全文：合并保留旧 texts 字段
+    if (
+      !d.texts_included &&
+      currentDiff.value?.texts_included &&
+      currentDiff.value.chapter_num === d.chapter_num
+    ) {
+      d.original_text = currentDiff.value.original_text;
+      d.refactored_text = currentDiff.value.refactored_text;
+      d.texts_included = true;
+    }
     currentDiff.value = d;
     if (d.texts_included) draftText.value = d.refactored_text || '';
   } catch (e: any) {
@@ -327,12 +341,18 @@ async function saveInlineEdit() {
   }
 }
 
+// R3 P4-05：巡检代次+路径快照守卫——切目录后旧巡检结果
+// 不得回填新目录界面
+let auditGen = 0;
 async function runAuditOrSearch(opts: { switchToAuditTab?: boolean; queryOverride?: string } = {}) {
   if (!props.port || !props.outputPath || auditing.value) return;
   const q = opts.queryOverride !== undefined ? opts.queryOverride.trim() : searchQuery.value.trim();
+  const gen = ++auditGen;
+  const pathSnap = props.outputPath;
   auditing.value = true;
   try {
-    const res = await fetchChaptersAudit(props.port, props.outputPath, q || undefined);
+    const res = await fetchChaptersAudit(props.port, pathSnap, q || undefined);
+    if (gen !== auditGen || pathSnap !== props.outputPath) return;
     auditSummary.value = res.summary;
     const map = new Map<number, ChapterAuditItem>();
     for (const item of res.items) {

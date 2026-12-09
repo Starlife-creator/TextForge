@@ -4,13 +4,31 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
 import { waitForPort } from './api/backend';
 import { connectSSE, disconnectSSE, type SSEHandlers } from './api/sse';
-const SettingsModal = defineAsyncComponent(() => import('./components/SettingsModal.vue'));
+// R3 P4-08：异步组件统一兜底——裸 defineAsyncComponent 在
+// chunk 加载失败（磁盘损坏/旧版本缓存）时只留空白且无任何
+// 提示。统一走 asyncComp：超时 20s、自动重试 2 次，仍失败
+// 则 fail 并把错误报到顶栏。
+function asyncComp(loader: () => Promise<any>) {
+  return defineAsyncComponent({
+    loader,
+    timeout: 20000,
+    onError(err: any, retry: () => void, fail: () => void, attempts: number) {
+      if (attempts <= 2) {
+        retry();
+      } else {
+        topError.value = `界面组件加载失败：${err?.message || err}，请刷新页面重试`;
+        fail();
+      }
+    },
+  });
+}
+const SettingsModal = asyncComp(() => import('./components/SettingsModal.vue'));
 import GateModal from './components/GateModal.vue';
-const HistoryModal = defineAsyncComponent(() => import('./components/HistoryModal.vue'));
-const VersionsModal = defineAsyncComponent(() => import('./components/VersionsModal.vue'));
+const HistoryModal = asyncComp(() => import('./components/HistoryModal.vue'));
+const VersionsModal = asyncComp(() => import('./components/VersionsModal.vue'));
 import RunStats from './components/RunStats.vue';
-const QualityModal = defineAsyncComponent(() => import('./components/QualityModal.vue'));
-const ChapterReviewWorkbench = defineAsyncComponent(
+const QualityModal = asyncComp(() => import('./components/QualityModal.vue'));
+const ChapterReviewWorkbench = asyncComp(
   () => import('./components/ChapterReviewWorkbench.vue'),
 );
 import { isReviewWorkbenchPhase } from './api/chapters';
@@ -397,13 +415,19 @@ function restore() {
     // 下限护栏：老版本可能存过 4096 之类的值，直接回填会让 /api/start 收到
     // 后端 ge=8000 拒绝的 422，而且报错很难懂。
     if (typeof p.contextWindow === 'number' && Number.isFinite(p.contextWindow))
-      contextWindow.value = Math.max(MIN_CONTEXT_WINDOW, Math.round(p.contextWindow));
+      // R3 P4-10：补上限夹值（旧版只有下限，篡改值可达天文数字）
+      contextWindow.value = Math.min(
+        2_000_000,
+        Math.max(MIN_CONTEXT_WINDOW, Math.round(p.contextWindow)),
+      );
     if (typeof p.authorStyle === 'string') authorStyle.value = p.authorStyle;
     // 白名单校验：localStorage 可能存着旧版/损坏的值，直接赋值会让
     // /api/start 收到非法 refactor_mode 而 422（提示还很难懂）。
     if (['full_rewrite', 'fidelity', 'fix_gaps', 'reskin'].includes(p.refactorMode))
       refactorMode.value = p.refactorMode;
-    if (typeof p.batchInterval === 'number') batchInterval.value = p.batchInterval;
+    // R3 P4-10：batchInterval 此前无任何夹值（负数/超大值直达后端）
+    if (typeof p.batchInterval === 'number' && Number.isFinite(p.batchInterval))
+      batchInterval.value = Math.min(3600, Math.max(0, Math.round(p.batchInterval)));
     if (typeof p.maxConcurrency === 'number')
       maxConcurrency.value = Math.min(4, Math.max(1, Math.round(p.maxConcurrency)));
     if (p.gates && typeof p.gates === 'object') {
@@ -437,7 +461,10 @@ function restore() {
       ['tRefactor', tRefactor],
       ['tStitch', tStitch],
     ] as const) {
-      if (typeof p[k] === 'number') ref.value = p[k];
+      // R3 P4-10：温度此前无夹值，篡改 localStorage 可写入
+      // -5/99 这类后端会拒绝或行为异常的值
+      if (typeof p[k] === 'number' && Number.isFinite(p[k]))
+        ref.value = Math.min(2, Math.max(0, p[k]));
     }
   } catch {
     /* 忽略损坏数据 */
@@ -447,11 +474,15 @@ function restore() {
 // C3：键盘快捷键（Space 暂停/恢复，Enter 确认当前弹窗）；输入组件内不触发
 function onKeydown(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null;
+  // R3 P4-03：按钮/链接焦点同样排除——否则 Enter 会同时触发
+  // 全局确认与按钮 click（如质检弹窗「停止」与强制导出并发）
   const typing =
     t &&
     (t.tagName === 'INPUT' ||
       t.tagName === 'TEXTAREA' ||
       t.tagName === 'SELECT' ||
+      t.tagName === 'BUTTON' ||
+      t.tagName === 'A' ||
       t.isContentEditable);
   if (typing) return;
   if (e.code === 'Space' && pipelineRunning.value && !e.repeat) {
@@ -775,18 +806,24 @@ async function openQuality() {
   }
 }
 
+// R3 P4-05：输出目录探测代次守卫（慢响应不得以旧覆新）
+let outInfoGen = 0;
 async function refreshOutInfo() {
   if (!port.value || !outputPath.value) {
     outInfo.value = null;
     return;
   }
+  const gen = ++outInfoGen;
+  const pathSnap = outputPath.value;
   try {
     const res = await apiFetch(
-      `${apiBase()}/api/output/inspect?output_path=${encodeURIComponent(outputPath.value)}`,
+      `${apiBase()}/api/output/inspect?output_path=${encodeURIComponent(pathSnap)}`,
     );
-    outInfo.value = res.ok ? await res.json() : null;
+    const data = res.ok ? await res.json() : null;
+    if (gen !== outInfoGen) return;
+    outInfo.value = data;
   } catch {
-    outInfo.value = null;
+    if (gen === outInfoGen) outInfo.value = null;
   }
 }
 async function clearOutputDir() {
@@ -830,17 +867,23 @@ watch([port, () => pipelineRunning.value], () => {
 });
 
 let statusInFlight = false;
+// R3 P4-04：状态代次——SSE 终态事件递增，终态前发出的在飞
+// fetchStatus 返回时若代次已变则整份丢弃，避免旧阶段回退
+// rawPhase 且轮询已停、无人再纠正。
+let statusGen = 0;
 async function fetchStatus(): Promise<boolean> {
   if (!port.value) return false;
   // R2-17/R2-05：在飞守卫——上一发未回时不再叠发（慢后端下轮询
   // 请求会排队堆积）
   if (statusInFlight) return false;
   statusInFlight = true;
+  const gen = statusGen;
   try {
     const q = outputPath.value ? `?output_path=${encodeURIComponent(outputPath.value)}` : '';
     const res = await apiFetch(`http://127.0.0.1:${port.value}/api/status${q}`);
     if (!res.ok) { statusInFlight = false; return false; }
     const s = await res.json();
+    if (gen !== statusGen) { statusInFlight = false; return false; }
     // R10：这两个字段过去被前端整个忽略。progress.json 读坏了 / 闸门超时暂停时，
     // 界面显示的是「一片空白，像什么都没跑」，而真相在响应的这两个字段里。
     if (s.progress_error) topError.value = `进度文件读不了：${s.progress_error}`;
@@ -1050,11 +1093,15 @@ function handleSSEEvent(event: string, payload: any) {
       if (payload.message) addLog(payload.message);
       break;
     case 'stream_chunk':
+      // R3 P4-02：重放的流式块不得重复追加到预览
+      if (payload._replay) break;
       // #2 节流后的流式增量：再按帧合并，避免逐 chunk 触发全量重渲染。
       streamBuf += payload.text || '';
       if (!streamRaf) streamRaf = requestAnimationFrame(flushStream);
       break;
     case 'split_ready':
+      // R3 P4-02：重放不得把已确认的闸门重新锁上（口径同轮询恢复）
+      if (payload._replay && isGateSettled('split')) break;
       // P0.3：拆书完成，等待用户确认拆分后进入诊断
       splitChapters.value = payload.chapters || [];
       splitDetection.value = payload.detection || null;
@@ -1062,6 +1109,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`拆书完成，共 ${splitChapters.value.length} 章，请确认`, 'warn');
       break;
     case 'fix_ready':
+      // R3 P4-02：重放守卫（同 split_ready）
+      if (payload._replay && isGateSettled('fix')) break;
       // fix_gaps 闭环：诊断断层清单已就绪，等待勾选确认
       fixGaps.value = payload.gaps || [];
       fixSelected.value = fixGaps.value.map((g: any) => g.id).filter(Boolean);
@@ -1069,6 +1118,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`断层诊断完成，共 ${fixGaps.value.length} 项，请勾选需要修复的断层`, 'warn');
       break;
     case 'accept_ready':
+      // R3 P4-02：重放守卫，键口径同 confirmAccept 的 markGateSettled
+      if (payload._replay && isGateSettled('accept:' + payload.batch_id)) break;
       // 逐章验收门：本批重构稿已产出，等待验收
       rawPhase.value = 'phase3_accept';
       reviewRefreshTick.value++;
@@ -1078,6 +1129,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`批次 ${payload.batch_id} 重构稿已产出，请验收后继续`, 'warn');
       break;
     case 'qc_failed':
+      // R3 P4-02：重放守卫（同 split_ready）
+      if (payload._replay && isGateSettled('qc')) break;
       // 质检拦截导出门：展示质检问题，供用户选择强制导出或停止
       rawPhase.value = 'phase3_qc';
       reviewRefreshTick.value++;
@@ -1121,7 +1174,7 @@ function handleSSEEvent(event: string, payload: any) {
       currentPhase.value = '完成';
       reviewRefreshTick.value++;
       closeAllGates();
-      stopStatusPolling(); // 空闲期不空转轮询；下次 startPipeline 会重新拉起
+      stopStatusPolling(); statusGen++; // 空闲期不空转轮询；下次 startPipeline 会重新拉起
       // 不再断开 SSE：后端 /api/events 会「跟随」current_run_id，
       // 保持连接才能让下一次 run 自动接上；断开等于把流打死且不再重连。
       topTip.value = `全部完成！成品在：${payload.output_dir}\\03_final`;
@@ -1135,7 +1188,7 @@ function handleSSEEvent(event: string, payload: any) {
       // 必须关掉所有闸门弹窗：.modal-mask 是 fixed + z-index:100，
       // 残留一个「停止/强制导出」弹窗会全屏锁死界面，用户连关闭按钮都点不到。
       closeAllGates();
-      stopStatusPolling();
+      stopStatusPolling(); statusGen++;
       topTip.value = '流水线已停止，进度已保留；再次点击"开始重构"可从断点继续';
       addLog('流水线已停止', 'warn');
       stopElapsed();
@@ -1151,7 +1204,7 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`错误：${payload.message || payload.code}`, 'err');
       pipelineRunning.value = false;
       closeAllGates();
-      stopStatusPolling();
+      stopStatusPolling(); statusGen++;
       topError.value = payload.message || payload.code || '未知错误';
       stopElapsed();
       refreshHistory();
@@ -1604,18 +1657,21 @@ async function exportLog() {
   addLog(`已导出日志（${eventLog.value.length} 条）`);
 }
 
+// R3 P4-05：对照正文代次守卫（快速切换章节时慢响应不覆盖当前选中）
+let cmpTextGen = 0;
 async function loadComparisonText() {
   if (!port.value || !outputPath.value || !comparisonSel.value) {
     comparisonText.value = '';
     return;
   }
+  const gen = ++cmpTextGen;
+  const selSnap = comparisonSel.value;
   try {
-    comparisonText.value = await fetchComparisonText(
-      port.value,
-      outputPath.value,
-      comparisonSel.value,
-    );
+    const text = await fetchComparisonText(port.value, outputPath.value, selSnap);
+    if (gen !== cmpTextGen) return;
+    comparisonText.value = text;
   } catch (e: any) {
+    if (gen !== cmpTextGen) return;
     comparisonText.value = '';
     topError.value = `对照正文读取失败：${e.message}`;
   }
@@ -1928,6 +1984,8 @@ const canStart = computed(
             <option value="md">md</option>
             <option value="docx">docx</option>
           </select>
+          <!-- R3 遗留项：明示输出格式口径，避免用户误以为可选 -->
+          <span class="hint">输出格式随输入格式（如需 docx 成品，请用 docx 输入）</span>
         </div>
 
         <div class="row">
@@ -2484,8 +2542,8 @@ const canStart = computed(
         :regenerating-ids="regenerating"
         @regen="regenChapter"
         @review-updated="fetchStatus"
-        @log="(msg, lvl) => addLog(msg, lvl)"
-        @error="(msg) => (topError = msg)"
+        @log="(msg: string, lvl: any) => addLog(msg, lvl)"
+        @error="(msg: string) => (topError = msg)"
       />
     </main>
 
