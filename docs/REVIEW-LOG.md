@@ -230,6 +230,18 @@ B4.1 ✅ 0bde150 | Rust 侧 `create_dir_all` 失败 ⇒ **不注入** `TEXTFORGE
 
 > **批 10 收口（2026-12-09）**：后端 pytest 499 passed/1 skipped（批 9 基线 389）、ruff 全过、mypy 0 errors（58 文件，全局 check_untyped_defs 已开）、regression/event-stream 全过、e2e 以净化 no_proxy 环境本机 Linux 重跑定性（结果见仓外报告）；前端 vitest 52、vue-tsc 0、生产构建成功。**未落地**：① P3-02 run_id 全面强制必填（需 e2e 同步改造）；② P3-14 整表重写改增量（已落 (mtime,size) 字数缓存）；③ P5-02 phase3/pipeline 本体假 LLM 夹具；④ P5-08 依赖重锁（含 mypy 2.x 大版本）留独立批次；⑤ workflow 改动（覆盖率门槛/三平台脚本/分支触发）提取至仓外 `tf-r3-build-check.yml.txt`；⑥ 遗留：regen 簇外移（与 refactor 内部深耦合）、Workbench 样式拆分、App.vue composables 化、B904 存量 30 处、CSP 收紧、组件挂载测试（缺 @vue/test-utils）。
 
+## 2.12 批 11：2026-12-09 R3 分支 CI 收绿（分支 fix/audit-r3-remediation）
+
+PR #4 首次 CI（run 48267345523）四条腿红：static 的 `format:check`、rust-nonwindows 的 `cargo audit`（8 个漏洞）、backend 的 Windows/macOS `pip install -r requirements-dev.txt`（`--require-hashes` 下缺平台依赖）。本批只修这三处，不动业务代码。
+
+| 条目 | 内容 | 验证 | 回归钉 |
+|---|---|---|---|
+| R3-CI-1 排版 | `src/App.vue`、`src/api/sse.test.ts`、`src/components/SettingsModal.vue` 按 Prettier 重排（只改排版，不改行为） | `npm run format:check` 全绿、`npm run lint` exit 0、vitest 52 项通过 | 三文件再出现格式差异即 CI 红 |
+| R3-CI-2 dev 锁平台依赖 | 补 `pefile==2023.2.7`（win32）、`pywin32-ctypes==0.2.3`（win32）、`macholib==1.16.4`（darwin）、`colorama==0.4.6`（win32），带 `sys_platform` 标记与 sha256 | 本机 `pip install --dry-run -r requirements-dev.txt` exit 0；PyPI 查这 4 个包漏洞数均为 0 | 去掉任一条 ⇒ Windows/macOS runner 的安装步骤红 |
+| R3-CI-3 Cargo.lock 漏洞 | cookie 0.18.2→0.18.3、quinn-proto 0.11.18→0.11.19、quinn-udp 0.5.15→0.5.16、serde_json 1.0.151→1.0.157、url 2.5.8→2.5.9、form_urlencoded 1.2.2→1.2.3（url 2.5.9 的新下限）；锁内 textforge 0.13.1→0.13.2 与 Cargo.toml 对齐 | 6 个 checksum 逐条对照 crates.io 索引一致；OSV 核 8 条 RUSTSEC 的 fixed 版本均 ≤ 新版本；`cargo check` / `cargo test` 离线 exit 0、18 项通过、锁文件未被 cargo 改写 | 任一条退回旧版本 ⇒ `cargo audit` 红 |
+
+> **批 11 收口（2026-12-09）**：三个提交 ✅ c199036 / ✅ 6a9c412 / ✅ 0ef7a86 各只动一处。**未落地**：19 条 `cargo audit` 警告级条目（3 unsound / 10 unmaintained / 6 yanked）未处理——`cargo audit` 今日不因其失败，其中 glib ≥0.20 要 tauri 2.13 全栈升级，留独立批次；P5-08 依赖重锁（含 mypy 2.x）仍按批 10 收口留独立批次。
+
 ## 3. 本轮明确不做
 
 - **状态拆分 / 单写者队列**（R6+R7 的正解）：需要改 `progress_lock` 的所有权模型，属架构项，需拍板后单开一轮；本轮只落 B2.3 这种不动模型的半步。**重测条件**：若 `progress.json` 实际尺寸分布中位数 > 30 MB，或 `/api/status` p99 > 200 ms，必须启动。
