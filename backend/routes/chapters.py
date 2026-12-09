@@ -104,7 +104,13 @@ def _read_chapter_text_candidates(base: Path, candidates: list[str]) -> str:
     for rel in candidates:
         if not rel:
             continue
-        p = _safe_inside_base(base, rel)
+        try:
+            p = _safe_inside_base(base, rel)
+        except HTTPException:
+            # R3 P3-16(2)：单个候选非法（DB 里存了 .. 或符号链接
+            # 路径）时跳过该候选即可，旧实现异常穿透使整个
+            # diff/audit 请求 400，而非降级到下一候选。
+            continue
         if p.is_file() and not p.is_symlink():
             try:
                 return p.read_text(encoding="utf-8-sig", errors="replace")
@@ -701,6 +707,9 @@ async def review_chapter(
 
     has_edit = "edited_text" in payload and payload["edited_text"] is not None
     edited_text = str(payload["edited_text"]) if has_edit else None
+    # R3 P3-17：edited_text 整串进内存并做全量 diff，封顶 20M 字符
+    if edited_text is not None and len(edited_text) > 20_000_000:
+        raise HTTPException(422, "edited_text 过长（上限 2000 万字符）")
 
     raw_status = payload.get("review_status")
     if raw_status is None:

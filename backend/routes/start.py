@@ -43,6 +43,12 @@ async def start(req: StartRequest):
     async with state.pipeline_lock:
         if state.pipeline_running:
             raise HTTPException(409, "pipeline_already_running")
+        # R3 P3-01（e2e 实测后修订）：此处不因「上一轮 task 未
+        # 收尾」而拒绝——e2e 与前端都有「stop 后立即同目录再
+        # start」的合法快速重跑，硬 409 会误伤（e2e out13 探针
+        # 实测失败）。覆盖风险由 run_pipeline 的 finally 双重
+        # 守卫承担：已被接管时跳过全局状态清理（既有）且跳过
+        # progress 整份落盘（P3-01 落盘侧守卫）。
         state.pipeline_running = True
         state.stop_requested = False
         state.pause_event.set()

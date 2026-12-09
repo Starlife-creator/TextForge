@@ -32,6 +32,23 @@ def replace_with_retry(tmp: str, path: Path) -> None:
 _replace_with_retry = replace_with_retry
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """best-effort 目录 fsync（R3 P3-12）：POSIX 上 rename 后目录项
+    不 fsync 目录，掉电/系统崩溃后新文件可能消失或回到旧版——
+    progress.json（续跑依据）与 port.json（外壳找后端）都在此列。
+    Windows 无法以此方式打开目录、NTFS 语义不同，跳过。"""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def atomic_write_json(path: Path, data: dict, *, pretty: bool = True, sync: bool = True):
     """原子写 JSON（临时文件 + os.replace）。
 
@@ -56,6 +73,8 @@ def atomic_write_json(path: Path, data: dict, *, pretty: bool = True, sync: bool
             if sync:
                 os.fsync(f.fileno())
         _replace_with_retry(tmp, path)
+        if sync:
+            _fsync_dir(path.parent)
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -73,6 +92,7 @@ def atomic_write_text(path: Path, text: str):
             f.flush()
             os.fsync(f.fileno())
         _replace_with_retry(tmp, path)
+        _fsync_dir(path.parent)
     except Exception:
         if os.path.exists(tmp):
             os.unlink(tmp)

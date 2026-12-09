@@ -13,7 +13,7 @@ from routes import state
 from utils.appdir import data_dir
 from utils.version import VERSION
 from utils.errors import raise_internal_error
-from utils.redact import _strip_url_credentials
+from utils.redact import _mask_url_query, _strip_url_credentials
 from urllib.parse import urlparse
 import logging
 
@@ -277,7 +277,30 @@ async def system_shutdown(payload: dict = Body(default={})):
         raise HTTPException(409, "流水线运行中，请先停止流水线或勾选强制关闭")
 
     async def _bye():
-        logger.info("[system] 收到停机指令，进程即将退出")
+        logger.info("[system] 收到停机指令，正在优雅停机")
+        # R3 P3-15（温和版）：退出前 best-effort 收尾——旧实现
+        # sleep 0.25s 直接 os._exit：流水线 finally 不执行、
+        # .tfproj.db 不 checkpoint，WAL 尾部事务在便携拷贝
+        # 目录时可能丢失。现先请求停流水线、等 task 收尾
+        # （上限约 3s，超时仍退出），再 checkpoint 当前输出
+        # 目录的 DB。完整优雅停机（等待全部闸门/多目录）
+        # 记入 R3 未落地清单。
+        if state.pipeline_running:
+            state.stop_requested = True
+        task = state.pipeline_task
+        if task is not None and not task.done():
+            for _ in range(30):
+                if task.done():
+                    break
+                await asyncio.sleep(0.1)
+        try:
+            from core.project_db import checkpoint_project_db
+
+            if state.current_output_path:
+                await asyncio.to_thread(
+                    checkpoint_project_db, Path(state.current_output_path))
+        except Exception as e:
+            logger.warning(f"[system] 停机前 checkpoint 失败（忽略）: {e}")
         await asyncio.sleep(0.25)
         os._exit(0)
 
@@ -297,8 +320,9 @@ def _validate_probe_url(api_url: str) -> None:
 
 
 def _safe_url(url: str) -> str:
-    """回显/日志前的 URL 脱敏：剥掉 userinfo 凭据（审计 M2）。"""
-    return _strip_url_credentials(url)
+    """回显/日志前的 URL 脱敏：剥掉 userinfo 凭据（审计 M2），
+    并遮蔽查询串中的凭据参数（R3 P3-11）。"""
+    return _mask_url_query(_strip_url_credentials(url))
 
 
 def _models_candidates(api_url: str) -> list[str]:

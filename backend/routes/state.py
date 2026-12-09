@@ -33,8 +33,19 @@ def check_run_id(run_id: str | None, *, only_when_running: bool = False) -> None
       run_id 且与当前不一致就 409，哪怕流水线已停；
     - 章节端点：only_when_running=True——流水线未运行时不拦，避免
       停机后的浏览/审阅被上一轮的 run_id 卡住。
+
+    R3 P3-02 口径（明确记录的取舍）：缺失 run_id 仍放行——e2e
+    驱动闸门时刻意不带 run_id，因 /api/status 的 run_id 在 run
+    起始接管窗口内滞后于真实 run，强制必填会误伤合法确认；
+    前端正式调用均带 run_id。残余风险（漏传的旧页面/脚本可
+    干扰当前 run）以告警日志使之可观测：运行中收到无 run_id
+    的校验调用即记 warning，便于事后审计。全面强制必填记入
+    R3 报告未落地清单，需 e2e 改造同步进行。
     """
     if not run_id:
+        if pipeline_running and current_run_id:
+            logger.warning(
+                "[state] 控制请求未带 run_id（运行中放行，见 P3-02 口径）")
         return
     if only_when_running and not pipeline_running:
         return

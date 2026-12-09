@@ -34,12 +34,24 @@ class ProgressUnreadable(RuntimeError):
 
 # 审计 M3：DB 同步失败不能只吞进日志——记录到进程内注册表，状态接口
 # 据此向用户提示「双写分叉」；下一次同步成功即清除。
-_DB_SYNC_FAILURES: dict[Path, str] = {}
+_DB_SYNC_FAILURES: dict[str, str] = {}
+
+
+def _db_sync_key(progress_path: Path) -> str:
+    """注册表键统一规范化（R3 P3-05）：resolve 后的规范路径，
+    避免写入方与 status 查询方路径表示法不同（相对/链接别名）
+    时查不到、M3 分叉告警静默失效。"""
+    import os
+
+    try:
+        return os.path.normcase(str(Path(progress_path).resolve()))
+    except OSError:
+        return str(progress_path)
 
 
 def get_db_sync_failure(progress_path: Path) -> str | None:
     """返回该 progress.json 最近一次 .tfproj.db 同步失败信息（无则 None）。"""
-    return _DB_SYNC_FAILURES.get(Path(progress_path))
+    return _DB_SYNC_FAILURES.get(_db_sync_key(progress_path))
 
 
 def _sync_project_db_safely(progress_path: Path, data: dict) -> None:
@@ -50,9 +62,9 @@ def _sync_project_db_safely(progress_path: Path, data: dict) -> None:
     try:
         from core.project_db import get_project_db
         get_project_db(p.parent).sync_from_progress(data, progress_path=p)
-        _DB_SYNC_FAILURES.pop(p, None)
+        _DB_SYNC_FAILURES.pop(_db_sync_key(p), None)
     except Exception as e:
-        _DB_SYNC_FAILURES[p] = f"{type(e).__name__}: {e}"
+        _DB_SYNC_FAILURES[_db_sync_key(p)] = f"{type(e).__name__}: {e}"
         logger.warning(f"[progress_io] .tfproj.db 同步失败（progress.json 已完好）: {e}")
 
 

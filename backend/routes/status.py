@@ -207,7 +207,7 @@ def _read_blueprint_text(target: Path) -> str | None:
 def _read_diag_gaps(diag_path):
     """读取诊断 JSON 目录的 gaps，供断层勾选恢复。"""
     diag_dir = Path(diag_path)
-    gaps = []
+    gaps: list = []
     if not diag_dir.is_dir():
         return gaps
     for f in sorted(diag_dir.glob("diagnose_*.json")):
@@ -325,11 +325,15 @@ def _read_comparison(comp_dir: Path, name: str) -> list[dict]:
     if not _COMPARISON_NAME_RE.match(name):
         return []
     try:
-        f = (comp_dir / name).resolve()
+        raw = comp_dir / name
+        # R3 P3-16(1)：先对未解析路径判符号链接再 resolve——旧顺序
+        # 先 resolve 后 is_symlink，解析后路径几乎永不是链接本体，
+        # 拒绝检查实际失效（与 _list_comparisons 口径不一致）。
+        if raw.is_symlink():
+            return []
+        f = raw.resolve()
         base = comp_dir.resolve()
         if not str(f).startswith(str(base) + os.sep):
-            return []
-        if f.is_symlink():
             return []
     except OSError:
         return []

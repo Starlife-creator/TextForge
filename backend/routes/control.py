@@ -92,6 +92,9 @@ async def split_redo(payload: dict = Body(...)):
     markers = payload.get("markers", []) or []
     if not isinstance(markers, list) or not any(str(m).strip() for m in markers):
         raise HTTPException(422, "markers 必须是非空的字符串数组")
+    # R3 P3-17：dict 体端点输入封顶（与 StartRequest 侧上限对齐）
+    if len(markers) > 1000 or any(len(str(m)) > 500 for m in markers):
+        raise HTTPException(422, "markers 条数 ≤1000 且单条 ≤500 字")
     req = state.current_req
     if getattr(req, "input_mode", "") != "single_file":
         raise HTTPException(422, "只有单文件模式支持按自定义标记重新拆分；多文件模式请直接调整文件")
@@ -120,6 +123,10 @@ async def fix_confirm(payload: dict = Body(...)):
     fix_list = payload.get("fix_list", []) or []
     if not isinstance(fix_list, list):
         raise HTTPException(422, "fix_list 必须为数组")
+    # R3 P3-17：fix_list 整表写入 progress.json，条数与单条长度封顶
+    if len(fix_list) > 5000 or any(
+            not isinstance(x, str) or len(x) > 500 for x in fix_list):
+        raise HTTPException(422, "fix_list 条数 ≤5000 且单条 ≤500 字")
     output_path = state.current_output_path
     if not output_path: raise HTTPException(409, "no_active_run")
     progress_path = Path(output_path) / "progress.json"
@@ -143,6 +150,29 @@ async def open_output(payload: dict = Body(...)):
     """在系统文件管理器打开输出目录（本地调用，无需额外插件）。"""
     path = payload.get("output_path") or ""
     p = Path(path)
+    # R3 P3-03：限定可打开的目录——旧实现任意目录都开，绕过
+    # /api/system/open 的白名单口径（同一能力两套口径，宽的使
+    # 窄的失去意义）。只允许当前 run 的输出目录与历史注册表中
+    # 已知的输出目录，其余 400。
+    def _key(q: Path) -> str:
+        try:
+            return os.path.normcase(str(q.resolve()))
+        except Exception:
+            return os.path.normcase(os.path.abspath(str(q)))
+
+    allowed = set()
+    if state.current_output_path:
+        allowed.add(_key(Path(state.current_output_path)))
+    try:
+        from routes import history as _history
+
+        for entry in (_history._load().get("entries") or {}).values():
+            if entry.get("output_path"):
+                allowed.add(_key(Path(entry["output_path"])))
+    except Exception as e:
+        logger.warning(f"[control] 读取历史注册表失败（open_output 白名单）: {e}")
+    if _key(p) not in allowed:
+        raise HTTPException(400, "只允许打开当前或历史记录中的输出目录")
     if not p.is_dir():
         raise HTTPException(404, f"输出目录不存在: {path}")
     try:

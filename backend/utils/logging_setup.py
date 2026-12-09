@@ -21,7 +21,7 @@ def setup_logging():
     # 是从自己的子 logger 发出的：callHandlers 只跑 handler 自己的 filter，祖先 logger
     # 的 filter 从不参与 ⇒ 这一行对它们无效，真正的兜底见 attach_redaction_to_handlers。
     logging.getLogger().addFilter(SensitiveFilter())
-    log_queue = queue.Queue(-1)
+    log_queue: queue.Queue = queue.Queue(-1)
     queue_handler = QueueHandler(log_queue)
     logger.addHandler(queue_handler)
     listener = QueueListener(log_queue, file_handler)

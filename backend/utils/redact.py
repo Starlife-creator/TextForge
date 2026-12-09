@@ -88,6 +88,19 @@ def _strip_url_credentials(text: str) -> str:
     return _URL_CREDENTIAL_PATTERN.sub(r"\g<scheme>", text)
 
 
+_QUERY_SECRET_PATTERN = re.compile(
+    r"([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|password|key)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _mask_url_query(text: str) -> str:
+    """遮蔽 URL 查询串里的凭据参数值（R3 P3-11）：只剥 userinfo
+    不够，?api_key=… 形态的密钥（部分服务商/代理把 key 放 query）
+    会经探测错误回显进入 HTTP 响应与 backend.log。"""
+    return _QUERY_SECRET_PATTERN.sub(r"\1***", text)
+
+
 def _mask_text(text: str) -> str:
     text = _BEARER_PATTERN.sub(r"\1***", text)
     text = _SECRET_PATTERN.sub(r"\1\2***", text)

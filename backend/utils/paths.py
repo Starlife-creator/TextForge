@@ -77,10 +77,10 @@ def validate_request_paths(req) -> tuple[Path, Path]:
     # 多文件模式输入是目录；单文件模式以其所在目录作为比较基准
     input_base = input_path if req.input_mode == "multi_file" else input_path.parent
     norm_base = _norm(input_base)
-    try:
-        output_path.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        raise PathValidationError(f"输出目录无法创建：{output_path}（{e}）")
+    # R3 P3-09：先判后建——旧实现先 mkdir 再做规范化比较，被拒的
+    # 请求也会在输入目录里留下一个空输出目录（恰是该校验要防的
+    # 污染），且 /api/start 的 409 拒绝同样有建目录副作用。
+    # resolve() 对不存在的路径同样可算，先完成全部比较再建。
     norm_output = _norm(output_path)
 
     if norm_output == norm_base:
@@ -100,6 +100,12 @@ def validate_request_paths(req) -> tuple[Path, Path]:
         norm_dj = os.path.normcase(str(dj_resolved))
         if norm_dj != norm_output and not norm_dj.startswith(norm_output + os.sep):
             raise PathValidationError("诊断输出目录必须位于输出目录之内")
+
+    # 全部合法性判断通过后才真正创建输出目录（先判后建）
+    try:
+        output_path.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise PathValidationError(f"输出目录无法创建：{output_path}（{e}）")
 
     # 输出目录可写探测
     probe = output_path / ".textforge_write_probe"
