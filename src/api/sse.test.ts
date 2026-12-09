@@ -102,17 +102,13 @@ describe('api/sse', () => {
     await p; // 第一发失败，调度 1s 后重连
     expect(statuses[statuses.length - 1]).toMatchObject({ attempt: 1, retrying: true });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(statuses).toContainEqual(
-      expect.objectContaining({ connected: true, attempt: 0 }),
-    );
+    expect(statuses).toContainEqual(expect.objectContaining({ connected: true, attempt: 0 }));
   });
 
   it('坏 JSON 不触发 onEvent（解析失败被吞并记录）', async () => {
     const events: any[] = [];
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    (apiFetch as any).mockResolvedValue(
-      streamResponse(['data: {not json}\n\n']),
-    );
+    (apiFetch as any).mockResolvedValue(streamResponse(['data: {not json}\n\n']));
     await connectSSE(1234, { onEvent: (t, p) => events.push([t, p]) });
     expect(events).toEqual([]);
     expect(errSpy).toHaveBeenCalled();

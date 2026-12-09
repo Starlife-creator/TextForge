@@ -28,9 +28,7 @@ const HistoryModal = asyncComp(() => import('./components/HistoryModal.vue'));
 const VersionsModal = asyncComp(() => import('./components/VersionsModal.vue'));
 import RunStats from './components/RunStats.vue';
 const QualityModal = asyncComp(() => import('./components/QualityModal.vue'));
-const ChapterReviewWorkbench = asyncComp(
-  () => import('./components/ChapterReviewWorkbench.vue'),
-);
+const ChapterReviewWorkbench = asyncComp(() => import('./components/ChapterReviewWorkbench.vue'));
 import { isReviewWorkbenchPhase } from './api/chapters';
 import {
   applyThemeToRoot,
@@ -881,9 +879,15 @@ async function fetchStatus(): Promise<boolean> {
   try {
     const q = outputPath.value ? `?output_path=${encodeURIComponent(outputPath.value)}` : '';
     const res = await apiFetch(`http://127.0.0.1:${port.value}/api/status${q}`);
-    if (!res.ok) { statusInFlight = false; return false; }
+    if (!res.ok) {
+      statusInFlight = false;
+      return false;
+    }
     const s = await res.json();
-    if (gen !== statusGen) { statusInFlight = false; return false; }
+    if (gen !== statusGen) {
+      statusInFlight = false;
+      return false;
+    }
     // R10：这两个字段过去被前端整个忽略。progress.json 读坏了 / 闸门超时暂停时，
     // 界面显示的是「一片空白，像什么都没跑」，而真相在响应的这两个字段里。
     if (s.progress_error) topError.value = `进度文件读不了：${s.progress_error}`;
@@ -1174,7 +1178,8 @@ function handleSSEEvent(event: string, payload: any) {
       currentPhase.value = '完成';
       reviewRefreshTick.value++;
       closeAllGates();
-      stopStatusPolling(); statusGen++; // 空闲期不空转轮询；下次 startPipeline 会重新拉起
+      stopStatusPolling();
+      statusGen++; // 空闲期不空转轮询；下次 startPipeline 会重新拉起
       // 不再断开 SSE：后端 /api/events 会「跟随」current_run_id，
       // 保持连接才能让下一次 run 自动接上；断开等于把流打死且不再重连。
       topTip.value = `全部完成！成品在：${payload.output_dir}\\03_final`;
@@ -1188,7 +1193,8 @@ function handleSSEEvent(event: string, payload: any) {
       // 必须关掉所有闸门弹窗：.modal-mask 是 fixed + z-index:100，
       // 残留一个「停止/强制导出」弹窗会全屏锁死界面，用户连关闭按钮都点不到。
       closeAllGates();
-      stopStatusPolling(); statusGen++;
+      stopStatusPolling();
+      statusGen++;
       topTip.value = '流水线已停止，进度已保留；再次点击"开始重构"可从断点继续';
       addLog('流水线已停止', 'warn');
       stopElapsed();
@@ -1204,7 +1210,8 @@ function handleSSEEvent(event: string, payload: any) {
       addLog(`错误：${payload.message || payload.code}`, 'err');
       pipelineRunning.value = false;
       closeAllGates();
-      stopStatusPolling(); statusGen++;
+      stopStatusPolling();
+      statusGen++;
       topError.value = payload.message || payload.code || '未知错误';
       stopElapsed();
       refreshHistory();
@@ -2478,7 +2485,8 @@ const canStart = computed(
           >
             {{ showChapterTree ? '▾' : '▸' }} 章节概览（{{ reconstructedCount }}/{{
               chapterRows.length
-            }} 已重构）
+            }}
+            已重构）
           </button>
         </div>
         <div v-if="showChapterTree && chapterRows.length" class="tree-box">
