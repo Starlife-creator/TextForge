@@ -58,6 +58,39 @@ def _existing_instance(port_file) -> dict | None:
         return None
 
 
+def _claim_port_file(port_file, payload: dict) -> bool:
+    """原子认领 port.json（R3 P3-19）：O_CREAT|O_EXCL 独占创建。
+
+    R2-09 修的是顺序双启（先 probe 旧实例再退出）；两进程同时
+    启动时都 probe 到无存活实例、各自无条件 unlink+重写，后写
+    者赢、前者成为 port.json 不可达的孤儿。现改为独占创建
+    认领：失败方再 probe——旧实例存活则退出让路；文件是残留
+    （实例已死）则删后重试一次。返回是否认领成功。
+    """
+    import json
+
+    for _attempt in range(2):
+        try:
+            fd = os.open(str(port_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if _existing_instance(port_file) is not None:
+                return False
+            try:
+                port_file.unlink()
+            except OSError:
+                return False
+            continue
+        except OSError:
+            return False
+        try:
+            os.write(fd, json.dumps(payload).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
 if __name__ == "__main__":
     dev_port = os.environ.get("TEXTFORGE_DEV_PORT")
     try:
@@ -78,10 +111,11 @@ if __name__ == "__main__":
         sock.listen(128)
         _append_boot_log(port, "booting")
 
-        from utils.atomic import atomic_write_json
-        if PORT_FILE.exists():
-            PORT_FILE.unlink()
-        atomic_write_json(PORT_FILE, {"port": port, "timestamp": time.time(), "pid": os.getpid()})
+        if not _claim_port_file(
+            PORT_FILE, {"port": port, "timestamp": time.time(), "pid": os.getpid()}
+        ):
+            _append_boot_log(port, "lost port.json claim race; exiting")
+            sys.exit(0)
 
         from uvicorn import Config, Server
         from app import app

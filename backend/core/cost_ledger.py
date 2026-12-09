@@ -29,8 +29,14 @@ def build_cost_ledger(progress: dict) -> dict:
                     for b in (progress.get("batches") or []) if isinstance(b, dict)}
     rows = []
     sum_p = sum_c = 0
+    # R3 P1-12：自然序（数字按数值、其余按字符串）——旧实现纯字符串序，
+    # ≥10 批时呈现 1,10,2 乱序
+    def _batch_key(kv: tuple) -> tuple:
+        s = str(kv[0])
+        return (0, int(s), "") if s.isdigit() else (1, 0, s)
+
     for bid, usage in sorted((progress.get("batch_usage") or {}).items(),
-                             key=lambda kv: str(kv[0])):
+                             key=_batch_key):
         p, c = _tokens(usage)
         sum_p += p
         sum_c += c

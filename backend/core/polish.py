@@ -77,9 +77,20 @@ async def polish_chapter_texts(client: object, req: object, ep: dict,
     prompt = (POLISH_PROMPT
               .replace("{level_hint}", _LEVEL_HINTS.get(level, _LEVEL_HINTS["standard"]))
               .replace("{body}", body))
+    # R3 P2-09：旧 payload 无 max_tokens 且温度写死 0.4——整批去味
+    # 输出量与整批正文同级，服务端默认上限（1024/4096 常见）一旦
+    # 截断，保真校验必不过、整批白花钱保留原文；温度则使该阶段
+    # 成为全流水线唯一不受用户配置管辖的调用。现按正文 token
+    # 估算设输出预留，温度读 req.temperatures.polish（旧 req
+    # 无此字段时回退 0.4，即原写死值）。
+    from core.budget import output_token_reserve
+    from utils.tokens import estimate_tokens
+    temps = getattr(req, "temperatures", None)
     payload = {"model": ep["model"],
                "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.4, "stream": True}
+               "temperature": getattr(temps, "polish", 0.4),
+               "max_tokens": output_token_reserve(estimate_tokens(body)),
+               "stream": True}
     parsed: dict = {}
 
     def _validate(text: str) -> None:

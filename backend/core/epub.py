@@ -19,8 +19,11 @@ import zipfile
 from pathlib import Path
 
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
-_UNDERLINE_ITALIC_RE = re.compile(r"_([^_\n]+?)_")
+# R3 P2-11：行内斜体加边界约束，防误伤普通文本——
+# 星号斜体要求内容首尾非空白（"3 * 4 * 5" 不触发）；
+# 下划线斜体要求两侧非单词字符（"my_var_name" 词中下划线不触发）。
+_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\s][^*]*?[^*\s]|[^*\s])\*(?!\*)")
+_UNDERLINE_ITALIC_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
 
 # XML 1.0 合法字符：#x9 / #xA / #xD / #x21-#xD7FF / #xE000-#xFFFD。
 # 其余控制字符（含 \x00-\x08 \x0b \x0c \x0e-\x1f）会让阅读器解析 chapter.xhtml
@@ -52,7 +55,12 @@ def md_to_html(text: str) -> str:
 
 
 def _chapter_title(ch: dict, index: int) -> str:
-    return str(ch.get("title") or ch.get("filename") or f"第 {index} 章")
+    # R3 P2-10：章节标题此前只做 html.escape 就进 nav/章节页——
+    # escape 不处理 \x0c 等 XML 1.0 非法字符，标题含控制字符时
+    # nav.xhtml 与 chapter_N.xhtml 均不可解析（正文路径 md_to_html
+    # 早已清理、书名/作者在 build_epub 已清理，唯独标题漏了）。
+    return _sanitize_xml_text(
+        str(ch.get("title") or ch.get("filename") or f"第 {index} 章"))
 
 
 def _content_opf(valid: list[dict], title: str, author: str, book_id: str) -> str:
@@ -164,7 +172,29 @@ def build_epub(chapters: list[dict], *, title: str, author: str = "") -> bytes:
 
 def write_epub(path: Path | str, chapters: list[dict], *, title: str,
                author: str = "") -> Path:
-    """把 EPUB 写到指定路径并返回 Path。"""
+    """把 EPUB 写到指定路径并返回 Path。
+
+    R3 P2-12：改为临时文件 + 原子替换（与 docx 的 _save_docx 同法）；
+    旧实现直写目标文件，写盘中途崩溃会留下截断的 .epub 与好成品
+    同名同目录、难以分辨。
+    """
+    import os
+    import tempfile
+
+    from utils.atomic import replace_with_retry
+
     path = Path(path)
-    path.write_bytes(build_epub(chapters, title=title, author=author))
+    data = build_epub(chapters, title=title, author=author)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path

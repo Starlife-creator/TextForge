@@ -1,5 +1,15 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Literal, Optional, List, Dict, Union
+from urllib.parse import urlparse
+
+
+def _check_http_url(value: str, label: str) -> str:
+    """URL 入口校验（R3 P3-10）：scheme 必须 http/https 且带 netloc，
+    与顶层 api_url 的 paths 校验同口径。"""
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label} 不合法：只允许 http/https 地址")
+    return value
 
 class Temperatures(BaseModel):
     # 审计 M6：温度必须有界，误填（如 99）应在入口 422 而不是靠下游
@@ -8,6 +18,9 @@ class Temperatures(BaseModel):
     blueprint: float = Field(default=0.5, ge=0.0, le=2.0)
     refactor: float = Field(default=0.8, ge=0.0, le=2.0)
     stitch: float = Field(default=0.6, ge=0.0, le=2.0)
+    # R3 P2-09：去味工序此前温度写死 0.4、不受用户配置管辖；
+    # 独立成字段，缺省 0.4 与旧写死值一致（缺省行为不变）。
+    polish: float = Field(default=0.4, ge=0.0, le=2.0)
 
 class StartRequest(BaseModel):
     input_mode: Literal["single_file", "multi_file"]
@@ -96,4 +109,43 @@ class StartRequest(BaseModel):
                 for ik, iv in val.items():
                     if not isinstance(iv, str) or len(iv) > 4096:
                         raise ValueError(f"models[{key}].{ik} 取值不合法")
+                # R3 P3-10：分阶段 api_url 此前绕过顶层 URL 校验，
+                # file:// 等地址能过模型校验、在 pick_endpoint 原样
+                # 返回后于深处含糊爆出。入口同口径校验为 422。
+                inner_url = val.get("api_url")
+                if inner_url:
+                    _check_http_url(inner_url, f"models[{key}].api_url")
+        return v
+
+    @field_validator("forbidden_canon", "fix_list", "chapter_markers")
+    @classmethod
+    def _check_list_item_lengths(cls, v: List[str]) -> List[str]:
+        # R3 P3-17：M6 只封顶了条数，单条字符串长度未封顶——超长
+        # 单条会被多处整份复制进 prompt/progress，放大内存与写盘。
+        for item in v or []:
+            if not isinstance(item, str) or len(item) > 2000:
+                raise ValueError("列表单条须为字符串且 ≤2000 字")
+        return v
+
+    @field_validator("name_map")
+    @classmethod
+    def _check_name_map_lengths(cls, v: Dict[str, str]) -> Dict[str, str]:
+        for k, val in (v or {}).items():
+            if len(str(k)) > 500 or len(str(val)) > 500:
+                raise ValueError("name_map 键与值均须 ≤500 字")
+        return v
+
+    @field_validator("api_key", "input_path", "output_path")
+    @classmethod
+    def _check_scalar_lengths(cls, v: str) -> str:
+        if v is not None and len(v) > 4096:
+            raise ValueError("字段过长（上限 4096 字）")
+        return v
+
+    @field_validator("proxy")
+    @classmethod
+    def _check_proxy(cls, v: Optional[str]) -> Optional[str]:
+        # R3 P3-10：proxy 此前无任何格式校验直达 httpx，误填排查成本高
+        if v:
+            _check_http_url(v, "proxy")
         return v

@@ -140,7 +140,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
             if state.stop_requested: raise asyncio.CancelledError()
             await state.wait_pause()
 
-            wave = []
+            wave: list = []
             while queue and len(wave) < max_conc:
                 batch = queue.popleft()
                 if batch['status'] == 'phase3_done':
@@ -180,7 +180,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                     # 第 2 层：上下文超限 → 对半拆批重跑
                     parts = _split_batch_in_progress(
                         progress, batch, reason="overflow",
-                        detail=(f"模型上限 {result.available} token" if result.available
+                        detail=(f"模型上限 {getattr(result, 'available', None)} token" if getattr(result, "available", None)
                                 else "超出模型上下文窗口"),
                         run_id=run_id)
                     await _save_progress(progress, progress_path)
@@ -188,7 +188,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                         # 只含 1 章（或 1 个不可拆的虚拟组）仍超限：给出可执行的建议
                         raise RuntimeError(
                             f"单章仍超出模型上下文：批次 {batch['batch_id']} 章节={batch['chapter_ids']}，"
-                            + (f"模型上限约 {result.available} token。" if result.available
+                            + (f"模型上限约 {getattr(result, 'available', None)} token。" if getattr(result, "available", None)
                                else "模型上下文不足。")
                             + "请调大模型上下文长度，或在导入时把该章拆成更小的文件。") from result
                     queue.extendleft(reversed(parts))
@@ -206,6 +206,7 @@ async def phase3_refactor_stitch(req, progress, progress_path, run_id, *, on_bat
                 if kind == "raise":
                     raise result
 
+                assert not isinstance(result, BaseException)  # kinds above consumed all exception results
                 output_files, batch_issues = result
                 wave_succeeded.append((batch, output_files))
                 logger.info(f"[phase3] batch {batch['batch_id']} 完成 文件={output_files}"
@@ -410,6 +411,26 @@ async def regen_single_chapter(req, output_path, chapter_id):
         committed["fresh"] = fresh_qc
         disk.setdefault("chapter_qc_overrides", {})[str(chapter_id)] = fresh_qc
         disk.setdefault("chapter_reviews", {})[str(chapter_id)] = {"status": "pending"}
+        # R3 P1-02：单章重生成的 LLM 消耗此前完全不入账——call_with_retry
+        # 返回的 usage 被直接丢弃，账本/预估/报表都查不到这笔钱（用户在
+        # 验收环节反复驳回重写时尤其失真）。与 _commit_qc 同一次合并写
+        # 并入磁盘 progress：总量 + stage_usage["regen"] 单列，沿用
+        # merge_progress_write「不拿旧快照盖盘」的纪律。
+        if isinstance(usage, dict) and usage:
+            acc = disk.setdefault(
+                "usage", {"prompt_tokens": 0, "completion_tokens": 0,
+                          "estimated": False})
+            sacc = disk.setdefault("stage_usage", {}).setdefault(
+                "regen", {"prompt_tokens": 0, "completion_tokens": 0})
+            for key in ("prompt_tokens", "completion_tokens"):
+                try:
+                    delta = int(usage.get(key, 0) or 0)
+                except (TypeError, ValueError):
+                    delta = 0
+                acc[key] = int(acc.get(key, 0) or 0) + delta
+                sacc[key] = int(sacc.get(key, 0) or 0) + delta
+            if usage.get("estimated"):
+                acc["estimated"] = True
 
     try:
         async with state.progress_lock:
@@ -689,8 +710,13 @@ async def _run_refactor_batch(client, req, output_path, recon_dir, blueprint_tex
             logger.warning(f"[phase3] 去味工序异常（保留原文）: {e}")
 
     # P1-3：逐批记账，供事后成本账本（core/cost_ledger）呈现
-    progress.setdefault('batch_usage', {})[str(batch.get('batch_id'))] = {
-        "prompt_tokens": _batch_tokens[0], "completion_tokens": _batch_tokens[1]}
+    # R3 P1-12：累加写而非覆盖——本批若因硬门抛错重跑，第一跑的消耗
+    # 已进 usage 总量，覆盖写会让差额无声沉入账本 other 桶。
+    _bu = progress.setdefault('batch_usage', {})
+    _prev = _bu.get(str(batch.get('batch_id'))) or {}
+    _bu[str(batch.get('batch_id'))] = {
+        "prompt_tokens": int(_prev.get("prompt_tokens", 0) or 0) + _batch_tokens[0],
+        "completion_tokens": int(_prev.get("completion_tokens", 0) or 0) + _batch_tokens[1]}
 
     # R2-08 硬门：空章/缺章是 BAD 级硬伤，但 qc_block_export 默认关，
     # 原先这类批次照样标 phase3_done、一路进最终成品（真实事故：
@@ -948,7 +974,7 @@ def _run_qc(output_path, progress):
     规则：空章 / 疑似重复（哈希相同）/ 残留机器分隔标记 / 疑似占位未完稿。"""
     output_path = Path(output_path)
     issues = []
-    hashes = {}
+    hashes: dict = {}
     for out_id in _iter_output_chapter_ids(progress):
         recon_file = output_path / "02_workspace/reconstructed" / f"chapter_{out_id}.txt"
         if not recon_file.exists():

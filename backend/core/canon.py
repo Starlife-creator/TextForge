@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 
 from utils.atomic import atomic_write_json
@@ -44,8 +45,13 @@ def empty_canon() -> dict:
 
 
 def upsert_asset(canon: dict, *, name: str, holder: str = "",
-                 status: str = "", chapter: str | None = None) -> dict:
-    """登记或更新地点/物品台账条目（R2 §3.1 最小形态，按名去重）。"""
+                 status: str = "", chapter: str | None = None) -> tuple[dict, bool]:
+    """登记或更新地点/物品台账条目（R2 §3.1 最小形态，按名去重）。
+
+    返回 (条目, 是否实际变更)。R3 P1-07：旧实现不区分新建/更新，
+    调用方按「条数增加」计数，既有资产的持有者变更不计 stats，
+    调用方据此误判「无变更」跳过 save_canon，变更静默丢失。
+    """
     name = str(name).strip()
     if not name:
         raise ValueError("台账条目名不能为空")
@@ -55,14 +61,18 @@ def upsert_asset(canon: dict, *, name: str, holder: str = "",
         entry = {"name": name, "holder": holder, "status": status,
                  "chapter": str(chapter) if chapter is not None else ""}
         canon["assets"].append(entry)
-    else:
-        if holder:
-            entry["holder"] = holder
-        if status:
-            entry["status"] = status
-        if chapter is not None:
-            entry["chapter"] = str(chapter)
-    return entry
+        return entry, True
+    changed = False
+    if holder and entry.get("holder") != holder:
+        entry["holder"] = holder
+        changed = True
+    if status and entry.get("status") != status:
+        entry["status"] = status
+        changed = True
+    if chapter is not None and entry.get("chapter") != str(chapter):
+        entry["chapter"] = str(chapter)
+        changed = True
+    return entry, changed
 
 
 def _canon_dir(output_path: Path) -> Path:
@@ -107,16 +117,49 @@ def load_canon(output_path: Path) -> dict:
             p["chapters"] = p["chapters"][-3:]
         cleaned_persons.append(p)
     data["persons"] = cleaned_persons
-    if "next_fid" not in data:
-        nums = [int(str(f.get("id") or "")[1:]) for f in data.get("foreshadows") or []
-                if str(f.get("id") or "")[1:].isdigit()]
-        data["next_fid"] = max(nums) if nums else len(data.get("foreshadows") or [])
-    data.setdefault("assets", [])
+    # R3 P1-05：next_fid 无条件与存量最大编号对齐。旧实现只在键缺失时
+    # 回填，存量陈旧值（手改/旧版 bug/合并冲突产物）会被原样保留，新伏笔
+    # 编号随即与存量碰撞；非数字的存量值按 0 处理，走同一 max 逻辑。
+    _fid_nums = [int(str(f.get("id") or "")[1:])
+                 for f in data.get("foreshadows") or []
+                 if isinstance(f, dict) and str(f.get("id") or "")[1:].isdigit()]
+    try:
+        _stored_fid = int(data.get("next_fid") or 0)
+    except (TypeError, ValueError):
+        _stored_fid = 0
+    data["next_fid"] = max(_stored_fid, max(_fid_nums) if _fid_nums else 0)
+    # R3 P1-08：foreshadows/assets 与 persons 做对等清洗。旧实现只清洗
+    # persons，伏笔缺 description、资产缺 name 的脏条目会直达注入/渲染
+    # 路径抛 KeyError，且注入路径无兜底，可打断整轮重构——与本函数
+    # 「不抛到流水线主循环」的承诺相悖。
     if not isinstance(data.get("foreshadows"), list):
         data["foreshadows"] = []
+    cleaned_foreshadows: list[dict] = []
     for f in data["foreshadows"]:
-        if isinstance(f, dict):
-            f.setdefault("resolved_chapters", [])
+        if not isinstance(f, dict) or not str(f.get("description") or "").strip():
+            logger.warning("[canon] 丢弃脏伏笔条目（非对象或缺 description）")
+            continue
+        f.setdefault("id", "")
+        f.setdefault("status", "open")
+        f.setdefault("planted_chapter", None)
+        f.setdefault("resolved_chapter", None)
+        f.setdefault("resolved_chapters", [])
+        cleaned_foreshadows.append(f)
+    data["foreshadows"] = cleaned_foreshadows
+    if not isinstance(data.get("assets"), list):
+        data["assets"] = []
+    cleaned_assets: list[dict] = []
+    for a in data["assets"]:
+        if not isinstance(a, dict) or not str(a.get("name") or "").strip():
+            logger.warning("[canon] 丢弃脏台账条目（非对象或缺 name）")
+            continue
+        a.setdefault("holder", "")
+        a.setdefault("status", "")
+        a.setdefault("chapter", "")
+        cleaned_assets.append(a)
+    data["assets"] = cleaned_assets
+    # R3 P1-01：load 时回放待确认队列（人物可能已被手改/后续波次登记）
+    _replay_pending(data)
     data.setdefault("version", 1)
     return data
 
@@ -137,23 +180,35 @@ def _archive_overflow(output_path: Path, canon: dict) -> None:
         return
     resolved.sort(key=lambda f: _chapter_num(f.get("resolved_chapter")) or -1)
     overflow = resolved[:len(resolved) - ARCHIVE_RESOLVED_KEEP]
-    canon["foreshadows"] = [f for f in canon["foreshadows"] if f not in overflow]
-    try:
-        apath = _canon_dir(output_path) / CANON_ARCHIVE_JSON
-        archive: dict = {"foreshadows": []}
-        if apath.exists():
+    # R3 P1-04：先成功写归档、再从主档移除溢出条目。旧实现先删后写，
+    # 归档写失败（磁盘满/权限/文件被占）即永久丢失溢出的已回收伏笔；
+    # 且归档文件损坏时以空表兜底续写，会静默销毁此前全部归档。
+    apath = _canon_dir(output_path) / CANON_ARCHIVE_JSON
+    archive: dict = {"foreshadows": []}
+    if apath.exists():
+        try:
+            loaded = json.loads(apath.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict) \
+                    or not isinstance(loaded.get("foreshadows"), list):
+                raise ValueError("归档结构不符")
+            archive = loaded
+        except (OSError, json.JSONDecodeError, ValueError):
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             try:
-                loaded = json.loads(apath.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    archive = loaded
-            except (OSError, json.JSONDecodeError):
-                pass
-        seen = {f.get("id") for f in archive.get("foreshadows") or []}
-        archive.setdefault("foreshadows", []).extend(
-            f for f in overflow if f.get("id") not in seen)
+                apath.rename(apath.with_name(f"{apath.name}.corrupt-{stamp}"))
+                logger.warning(f"[canon] 归档文件损坏，已改名备份: {apath.name}.corrupt-{stamp}")
+            except OSError:
+                logger.warning("[canon] 归档文件损坏且改名备份失败，保留溢出条目于主档")
+                return
+    seen = {f.get("id") for f in archive.get("foreshadows") or []}
+    archive.setdefault("foreshadows", []).extend(
+        f for f in overflow if f.get("id") not in seen)
+    try:
         atomic_write_json(apath, archive)
     except Exception as e:
-        logger.warning(f"[canon] 伏笔归档失败（忽略）: {e}")
+        logger.warning(f"[canon] 伏笔归档写入失败，溢出条目保留在主档: {e}")
+        return
+    canon["foreshadows"] = [f for f in canon["foreshadows"] if f not in overflow]
 
 
 def save_canon(output_path: Path, canon: dict) -> Path:
@@ -247,6 +302,7 @@ def upsert_foreshadow(canon: dict, *, description: str, chapter: str | None = No
         if f["description"] == description and f["status"] != "resolved":
             entry = f
             break
+    reused = entry is not None
     if entry is None:
         # 编号用持久计数器，避免归档移除条目后 len 缩小造成 ID 碰撞（R2-11）
         nxt = int(canon.get("next_fid") or 0) + 1
@@ -261,7 +317,12 @@ def upsert_foreshadow(canon: dict, *, description: str, chapter: str | None = No
         }
         canon["foreshadows"].append(entry)
     if status:
-        entry["status"] = status
+        # R3 P1-13：复用既有条目时状态只许单向推进（open→partial→
+        # resolved），默认参数 open 不得把 partial 打回 open 造成
+        # 「open 但有回收章」的自相矛盾状态。
+        order = {"open": 0, "partial": 1, "resolved": 2}
+        if not reused or order.get(status, 0) >= order.get(entry["status"], 0):
+            entry["status"] = status
     if resolved_chapter:
         entry["resolved_chapter"] = str(resolved_chapter)
         entry["status"] = "resolved"
@@ -427,7 +488,7 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
     """
     stats = {"new_persons": 0, "person_updates": 0,
              "new_foreshadows": 0, "resolved_foreshadows": 0, "pending_updates": 0,
-             "relation_updates": 0, "assets": 0}
+             "relation_updates": 0, "assets": 0, "skipped_foreshadows": 0}
     if not extract:
         return stats
 
@@ -459,6 +520,9 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
                       chapter=str(chapter_id))
         index = _index()
         stats["new_persons"] += 1
+    # R3 P1-01：新人物登记后回放待确认队列（此前排队的未命中更新）
+    if _replay_pending(canon):
+        index = _index()
     for item in extract.get("person_updates") or []:
         person = index.get(item["name"])
         if person is None:
@@ -483,10 +547,13 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
         desc = item["description"]
         dup = next((f for f in canon["foreshadows"]
                     if f.get("status") != "resolved"
-                    and _desc_similarity(desc, f["description"]) >= 0.6), None)
+                    and _is_duplicate_foreshadow(desc, f["description"])), None)
         if dup is not None:
-            # 同义伏笔重复登记拦截（C2-7）：与既有未回收条目高度重叠时不新建
-            logger.info(f"[canon] 新伏笔与既有条目 {dup.get('id')} 高度重叠，跳过登记: {desc[:40]}")
+            # 同义伏笔重复登记拦截（C2-7）：与既有未回收条目高度重叠时
+            # 不新建。R3 P1-06：跳过升为 warning 并计入 stats，波次日志
+            # 可见，避免误杀无声无息。
+            stats["skipped_foreshadows"] += 1
+            logger.warning(f"[canon] 新伏笔与既有条目 {dup.get('id')} 高度重叠，跳过登记: {desc[:40]}")
             continue
         before = len(canon["foreshadows"])
         upsert_foreshadow(canon, description=desc,
@@ -505,31 +572,112 @@ def apply_canon_extract(canon: dict, extract: dict, chapter_id: str) -> dict:
             stats["pending_updates"] += 1
             logger.warning(f"[canon] 关系更新未命中已知人物，转待确认队列: {item['name']}")
             continue
-        relations = person.setdefault("relations", {})
-        rel = relations.get(item["target"])
-        if rel is None:
-            relations[item["target"]] = {
-                "type": item["type"], "chapter": str(chapter_id),
-                "history": [{"chapter": str(chapter_id), "type": item["type"]}]}
-        elif rel.get("type") != item["type"]:
-            rel["type"] = item["type"]
-            rel["chapter"] = str(chapter_id)
-            rel.setdefault("history", []).append(
-                {"chapter": str(chapter_id), "type": item["type"]})
-            del rel["history"][:-5]
+        _apply_relation(person, item["target"], item["type"], str(chapter_id))
         stats["relation_updates"] += 1
     for item in extract.get("new_assets") or []:
-        before = len(canon.get("assets") or [])
-        upsert_asset(canon, name=item["name"], holder=item.get("holder", ""),
-                     status=item.get("status", ""), chapter=str(chapter_id))
-        if len(canon.get("assets") or []) > before:
+        # R3 P1-07：按实际变更计数（新建或字段变化），两条路径口径统一
+        _entry, changed = upsert_asset(
+            canon, name=item["name"], holder=item.get("holder", ""),
+            status=item.get("status", ""), chapter=str(chapter_id))
+        if changed:
             stats["assets"] += 1
     for item in extract.get("asset_updates") or []:
         if any(a.get("name") == item["name"] for a in canon.get("assets") or []):
-            upsert_asset(canon, name=item["name"], holder=item.get("holder", ""),
-                         status=item.get("status", ""), chapter=str(chapter_id))
-            stats["assets"] += 1
+            _entry, changed = upsert_asset(
+                canon, name=item["name"], holder=item.get("holder", ""),
+                status=item.get("status", ""), chapter=str(chapter_id))
+            if changed:
+                stats["assets"] += 1
+    # 本波新入队的待确认条目在本函数末尾统一封顶（回放发生在追加之前）
+    pending = canon.get("pending_updates")
+    if isinstance(pending, list) and len(pending) > PENDING_UPDATES_LIMIT:
+        canon["pending_updates"] = pending[-PENDING_UPDATES_LIMIT:]
     return stats
+
+
+def _apply_relation(person: dict, target: str, rtype: str, chapter_id: str) -> None:
+    """把一条关系更新写入人物条目（新建或变更类型并记 history）。"""
+    relations = person.setdefault("relations", {})
+    rel = relations.get(target)
+    if rel is None:
+        relations[target] = {
+            "type": rtype, "chapter": str(chapter_id),
+            "history": [{"chapter": str(chapter_id), "type": rtype}]}
+    elif rel.get("type") != rtype:
+        rel["type"] = rtype
+        rel["chapter"] = str(chapter_id)
+        rel.setdefault("history", []).append(
+            {"chapter": str(chapter_id), "type": rtype})
+        del rel["history"][:-5]
+
+
+#: 待确认队列保留上限（R3 P1-01）：超出后丢弃最旧条目。
+PENDING_UPDATES_LIMIT = 50
+
+
+def _replay_pending(canon: dict) -> int:
+    """回放待确认队列中已可命中的条目，返回回放条数（R3 P1-01）。
+
+    R2-03 把未命中更新转入 pending_updates 以免静默丢弃，但此前无
+    任何消费方：人物后来登记了，排队的更新也不回放、永久丢失，
+    队列还无界膨胀。现在在 load 与每次 apply（新人物登记后）时
+    回放：命中已登记人物（姓名∪别名）的条目立即应用并出队；
+    其余条目按 (kind, name, target) 去重后封顶保留待人工处理。
+    """
+    pending = canon.get("pending_updates")
+    if not isinstance(pending, list) or not pending:
+        return 0
+    index: dict = {}
+    for p in canon.get("persons") or []:
+        index.setdefault(p["name"], p)
+        for a in p.get("aliases") or []:
+            index.setdefault(a, p)
+    replayed = 0
+    remain: list[dict] = []
+    for item in pending:
+        if not isinstance(item, dict):
+            continue
+        person = index.get(str(item.get("name") or ""))
+        if person is None:
+            remain.append(item)
+            continue
+        if item.get("kind") == "relation":
+            if item.get("target") and item.get("type"):
+                _apply_relation(person, str(item["target"]),
+                                str(item["type"]),
+                                str(item.get("chapter") or ""))
+                replayed += 1
+            continue
+        if item.get("identity"):
+            person["identity"] = item["identity"]
+        if item.get("status"):
+            _set_status(person, item["status"], str(item.get("chapter") or ""))
+        replayed += 1
+    seen: set = set()
+    deduped: list[dict] = []
+    for item in reversed(remain):
+        key = (item.get("kind") or "person", item.get("name"),
+               item.get("target"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    deduped.reverse()
+    canon["pending_updates"] = deduped[-PENDING_UPDATES_LIMIT:]
+    if replayed:
+        logger.info(f"[canon] 待确认队列回放 {replayed} 条已登记人物的更新")
+    return replayed
+
+
+#: 新伏笔去重阈值（R3 P1-06 收紧）：bigram 交集/较短集在模板化句式
+#: （同主语同地点同动词、仅关键名词不同）下天然高分，0.6 会系统性误杀
+#: 「同场景不同信物」型独立伏笔（实测 sim=0.727 被吞）。收紧到 0.8：
+#: 该误杀对被放行，而 R2 的同义对（仅差虚词「的」，sim=0.8）仍拦截。
+_DEDUP_SIMILARITY = 0.8
+
+
+def _is_duplicate_foreshadow(new_desc: str, existing_desc: str) -> bool:
+    return _desc_similarity(new_desc, existing_desc) >= _DEDUP_SIMILARITY
 
 
 def _desc_similarity(a: str, b: str) -> float:
@@ -609,10 +757,14 @@ async def extract_canon_updates(req: object, chapter_texts: dict, canon: dict, *
     p_names: list[str] = []
     p_len = 0
     for p in all_persons:
-        if p_len + len(p["name"]) + 1 > EXTRACT_ARCHIVE_BUDGET_CHARS // 3 and p_names:
+        # R3 P1-14：档案段带上别名——人物仅以别名出场时 LLM 才知道
+        # 其已登记，减少误报 new_persons 与同名异人消歧失败。
+        aliases = p.get("aliases") or []
+        label = p["name"] + (f"（别名：{'、'.join(aliases)}）" if aliases else "")
+        if p_len + len(label) + 1 > EXTRACT_ARCHIVE_BUDGET_CHARS // 3 and p_names:
             break
-        p_names.append(p["name"])
-        p_len += len(p["name"]) + 1
+        p_names.append(label)
+        p_len += len(label) + 1
     persons = "、".join(p_names) or "（无）"
     open_sorted = sorted(
         (f for f in canon.get("foreshadows") or [] if f.get("status") != "resolved"),
@@ -663,8 +815,13 @@ def _person_line(p: dict) -> str:
     rel_part = ""
     relations = p.get("relations") or {}
     if relations:
+        # R3 P1-09：按最近变化章降序取前 4——旧实现按 dict 插入序，
+        # 最新建立/变化的关系反而被最早的陈旧关系挤出注入。
+        recent = sorted(
+            relations.items(),
+            key=lambda kv: -(_chapter_num(kv[1].get("chapter")) or -1))
         rel_part = "；关系=" + "、".join(
-            f"{t}:{r.get('type')}" for t, r in list(relations.items())[:4])
+            f"{t}:{r.get('type')}" for t, r in recent[:4])
     return (f"- **{p['name']}**{alias_part}：身份={identity}；状态={status}；"
             f"出场={chapters}{rel_part}")
 
@@ -697,7 +854,15 @@ def render_markdown(canon: dict) -> str:
     lines = ["# 人物 / 伏笔档案（自动维护，供一致性参照）", ""]
     lines.append("## 人物表")
     if canon["persons"]:
-        lines.extend(_person_line(p) for p in canon["persons"])
+        for p in canon["persons"]:
+            lines.append(_person_line(p))
+            # R3 P1-10：status_history 此前只写不读（不注入、不渲染），
+            # 用户无从「待查」。在人读版里以子行呈现最近 2 条旧状态；
+            # 不进注入上下文以免占预算。历史末条即当前状态，不重复。
+            history = p.get("status_history") or []
+            for h in history[:-1][-2:]:
+                lines.append(
+                    f"  - 历史状态（章={h.get('chapter') or '—'}）：{h.get('status')}")
     else:
         lines.append("- （暂无人物记录）")
     lines.append("")
@@ -712,6 +877,22 @@ def render_markdown(canon: dict) -> str:
         lines.extend(_asset_line(a) for a in canon["assets"])
     else:
         lines.append("- （暂无台账记录）")
+    # R3 P1-01：待确认队列对用户可见（此前只存在于 JSON、无人能查）
+    pending = canon.get("pending_updates") or []
+    if pending:
+        lines.append("")
+        lines.append("## 待确认更新（未命中已登记人物，登记后自动回放）")
+        for item in pending:
+            if item.get("kind") == "relation":
+                lines.append(
+                    f"- [关系] {item.get('name')} → {item.get('target')}："
+                    f"{item.get('type')}（章={item.get('chapter') or '—'}）")
+            else:
+                lines.append(
+                    f"- [人物] {item.get('name')}："
+                    f"身份={item.get('identity') or '—'}；"
+                    f"状态={item.get('status') or '—'}"
+                    f"（章={item.get('chapter') or '—'}）")
     return "\n".join(lines) + "\n"
 
 
@@ -725,8 +906,23 @@ _RESOLVED_HIT_LIMIT = 3
 
 
 def _is_exited(person: dict) -> bool:
+    """退场判定（R3 P1-11 收紧）：按标点分段，标记须出现在段首
+    （可带「已/已经」前缀）。旧实现是全文子串匹配，「获得死亡之瞳」
+    这类能力/道具名会被误判退场、主角被系统性降权。"""
     status = str(person.get("status") or "")
-    return any(m in status for m in _EXITED_MARKERS)
+    for seg in re.split(r"[；;，,、。！？\s]+", status):
+        seg = seg.strip()
+        if not seg:
+            continue
+        core = seg
+        for prefix in ("已经", "已"):
+            if core.startswith(prefix):
+                core = core[len(prefix):]
+                break
+        if any(seg.startswith(m) or core.startswith(m)
+               for m in _EXITED_MARKERS):
+            return True
+    return False
 
 
 def _person_recency(person: dict) -> tuple:
@@ -788,7 +984,10 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
         return len(line) + 1  # 换行符一并计入预算（R2 低项 C2-4）
 
     def _select(lines: list[str], header: str, cap: int) -> tuple[list[str], int]:
-        """在 cap 内贪心选行（表头计入 cap）；返回 (选中行, 实际占用)。"""
+        """在 cap 内贪心选行（表头计入 cap）；返回 (选中行, 实际占用)。
+
+        一行都没选进时占用记 0——表头不会被输出，不应占额度。
+        """
         if not lines or _cost(header) > cap:
             return [], 0
         picked: list[str] = []
@@ -797,7 +996,7 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
             if used + _cost(line) <= cap:
                 picked.append(line)
                 used += _cost(line)
-        return picked, used
+        return picked, used if picked else 0
 
     # 第一轮：各块只用自己的份额——伏笔预留 _FORESHADOW_RESERVE_RATIO，
     # 人物用剩余份额；无伏笔时人物可用全额（反之亦然）。
@@ -806,19 +1005,21 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     p_sel, p_used = _select(p_lines, p_header, p_cap)
     f_sel, f_used = _select(f_lines, f_header, budget_chars - p_used)
     # 第二轮互借：伏笔先用总额度补选（历史上被饿死的一方），人物后补。
+    # R3 P1-03：旧实现以「本块首轮非空」为借用前提，首轮全灭的块（单行
+    # 超过本块 cap）永远借不到对方闲置额度，整块被饿死。现改为只要
+    # 还有未选行就可借；首轮为空的块借第一行时须补计本块表头成本。
     total = p_used + f_used
-    if f_sel or not f_lines:
-        extra = [ln for ln in f_lines if ln not in f_sel]
-        for line in extra:
-            if total + _cost(line) <= budget_chars:
-                f_sel.append(line)
-                total += _cost(line)
-    if p_sel or not p_lines:
-        extra = [ln for ln in p_lines if ln not in p_sel]
-        for line in extra:
-            if total + _cost(line) <= budget_chars:
-                p_sel.append(line)
-                total += _cost(line)
+
+    def _borrow(sel: list[str], lines: list[str], header: str) -> None:
+        nonlocal total
+        for line in (ln for ln in lines if ln not in sel):
+            head = 0 if sel else _cost(header)
+            if total + head + _cost(line) <= budget_chars:
+                total += head + _cost(line)
+                sel.append(line)
+
+    _borrow(f_sel, f_lines, f_header)
+    _borrow(p_sel, p_lines, p_header)
     # 借用补选的行追加到本块末尾，顺序仍保持块内优先级（补选集是原序子集）。
 
     block: list[str] = []
@@ -832,6 +1033,9 @@ def build_canon_context(canon: dict, *, keywords: tuple[str, ...] = (),
     assets = canon.get("assets") or []
     if assets and total < budget_chars:
         a_header = "【地点物品台账（保持持有关系与状态一致）】"
+        # R3 P1-09：资产按最近变更章降序，截断时优先保留最近的
+        assets = sorted(assets,
+                        key=lambda a: -(_chapter_num(a.get("chapter")) or -1))
         a_sel, a_used = _select([_asset_line(a) for a in assets], a_header,
                                 budget_chars - total)
         if a_sel:

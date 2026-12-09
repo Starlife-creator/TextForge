@@ -67,7 +67,16 @@ def _safe_filename(name: str) -> str:
     for ch in '<>:"/\\|?*': name = name.replace(ch, '_')
     if name.upper().split('.')[0] in {"CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"}:
         name = f"_{name}"
-    return name.strip() or "重构终稿"
+    name = name.strip() or "重构终稿"
+    # R3 P2-18：长度截断——旧实现不截断，书名/源文件名很长时成品
+    # 名在 Windows 260 字符路径上限下写盘失败、且失败发生在流水线
+    # 最后一步。截断到 80 字并加 8 位短哈希防不同长名截断后撞名。
+    if len(name) > 80:
+        import hashlib
+
+        digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+        name = f"{name[:71]}_{digest}"
+    return name
 
 def _cleanup_backups(backup_dir: Path, keep: int = BACKUP_KEEP):
     """v8.8 新增：_backup 只保留最近 keep 个，避免无限增长。
