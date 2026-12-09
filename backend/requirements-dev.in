@@ -1,29 +1,31 @@
-# #14 开发/测试直接依赖清单（pip-compile 输入）。
+# #14 开发/测试直接依赖清单（uv pip compile 输入）。
 #
 # 开发锁生成（需联网）：
-#   pip-compile --generate-hashes requirements.in requirements-dev.in \
-#     -o requirements-dev.txt
+#   uv pip compile --universal --generate-hashes --allow-unsafe --no-strip-extras \
+#     --python-version 3.12 --output-file requirements-dev.txt requirements-dev.in requirements.in
 #
-# 哈希锁已生成（2026-12-08，审计 M4）：requirements-dev.txt 为
-# pip-compile --generate-hashes 的全量锁文件，更新时重新生成。
+# 哈希锁已生成（2026-12-08，审计 M4）。2026-12-09 批 12 用 --universal 重锁：一次解析
+# 覆盖 Windows/macOS/Linux 三平台——pyinstaller 的 pefile / pywin32-ctypes（win32）、
+# macholib（darwin）、pytest 的 colorama（win32）都是平台专属，旧锁缺这些，
+# Windows/macOS runner 的 --require-hashes 安装直接失败。
 
 # 运行时直接依赖（与 requirements.in 保持一致版本）
-fastapi==0.141.1
-uvicorn==0.53.0
-httpx[socks]==0.28.1
+fastapi==0.166.0
+uvicorn==0.56.0
+httpx[socks]==0.29.0
 python-docx==1.2.0
-pydantic==2.13.5
-chardet==7.6.0
+pydantic==2.14.4
+chardet==7.7.0
 cn2an==0.5.24
 
 # 构建工具
-pyinstaller==6.12.0
+pyinstaller==6.22.3
 
 # 测试工具
 pytest==9.2.0
-pytest-asyncio==1.3.0
-pytest-cov==7.0.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
 
 # 代码质量
-ruff==0.14.10
-mypy==1.19.1
+ruff==0.17.6
+mypy==2.4.1
